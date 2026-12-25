@@ -239,13 +239,21 @@ def form_for(files, entry=None, fallback_example=None, known_models=()):
     return spec
 
 
+def sandbox_mode():
+    mode = os.getenv("VAULT_SANDBOX", "auto").lower()
+    if mode in ("bwrap", "container"):
+        return mode
+    return "bwrap" if shutil.which("bwrap") else "container"
+
+
 def available():
-    return (
-        sys.platform == "linux"
-        and bool(shutil.which("bwrap"))
-        and (ROOT / ".runtime" / "numpy").is_dir()
-        and os.getenv("VAULT_RUN", "1") == "1"
-    )
+    if sys.platform != "linux" or os.getenv("VAULT_RUN", "1") != "1":
+        return False
+    if not (ROOT / ".runtime" / "numpy").is_dir():
+        return False
+    if sandbox_mode() == "bwrap":
+        return bool(shutil.which("bwrap"))
+    return True
 
 
 def command(asset_dir=None, model_dir=None):
@@ -318,6 +326,27 @@ def command(asset_dir=None, model_dir=None):
     return [*args, "/python/bin/python3", "-ISB", "/worker.py"]
 
 
+def container_env(asset_dir=None, model_dir=None, work_dir="/tmp"):
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(work_dir),
+        "TMPDIR": str(work_dir),
+        "MPLBACKEND": "Agg",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+        "LANG": "C.UTF-8",
+        "VAULT_PACKAGES_DIR": str(ROOT / ".runtime"),
+        "VAULT_WORK_DIR": str(work_dir),
+    }
+    if asset_dir and Path(asset_dir).is_dir():
+        env["VAULT_ASSET_DIR"] = str(asset_dir)
+    if model_dir and Path(model_dir).is_dir():
+        env["VAULT_MODEL_DIR"] = str(model_dir)
+    return env
+
+
 def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None):
     if not available():
         raise ImportProblem("Live runs are disabled on this server.")
@@ -354,14 +383,26 @@ def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None)
             notebook="cells" in target,
             photo=encode(photo or images.get(spec.get("example"))),
         )
-        with tempfile.TemporaryFile() as out:
+        with (
+            tempfile.TemporaryFile() as out,
+            tempfile.TemporaryDirectory(prefix="vault-run-") as work_dir,
+        ):
             try:
+                if sandbox_mode() == "bwrap":
+                    cmd = command(asset_dir=asset_dir, model_dir=model_dir)
+                    proc_env = {"PATH": "/usr/bin:/bin"}
+                    cwd = None
+                else:
+                    cmd = [sys.executable, "-ISB", str(ROOT / "worker.py")]
+                    proc_env = container_env(asset_dir, model_dir, work_dir)
+                    cwd = work_dir
                 result = subprocess.run(
-                    command(asset_dir=asset_dir, model_dir=model_dir),
+                    cmd,
                     input=json.dumps(payload).encode(),
                     stdout=out,
                     stderr=subprocess.DEVNULL,
-                    env={"PATH": "/usr/bin:/bin"},
+                    env=proc_env,
+                    cwd=cwd,
                     timeout=24,
                 )
             except subprocess.TimeoutExpired:

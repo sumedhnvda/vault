@@ -76,7 +76,27 @@ docker compose up -d --build
 
 Vault is now live at `https://vault.sumedhnavuda.com`, with SQLite and images persisted in the `vault_data` Docker volume.
 
-### Option 2: Railway, Render, or Fly.io
+### Option 2: Google Cloud Run (scale-to-zero + Litestream GCS persistence)
+
+Vault ships with Litestream and container-safe seccomp sandboxing (`VAULT_SANDBOX=container`) built into the [Dockerfile](Dockerfile):
+
+```sh
+# 1. Create a GCS bucket for SQLite replication, uploaded assets, and model cache
+gcloud storage buckets create gs://vault-data-<your-project> --location=asia-south1
+
+# 2. Build & deploy to Cloud Run Gen2
+gcloud run deploy vault \
+  --source . \
+  --region asia-south1 \
+  --execution-environment gen2 \
+  --memory 4Gi --cpu 2 --timeout 300 --max-instances 1 \
+  --allow-unauthenticated \
+  --add-volume name=vault-storage,type=cloud-storage,bucket=vault-data-<your-project> \
+  --add-volume-mount volume=vault-storage,mount-path=/mnt/gcs \
+  --set-env-vars "VAULT_DATA=/tmp/vault-data,VAULT_STORAGE=/mnt/gcs,VAULT_LITESTREAM_BUCKET=vault-data-<your-project>,VAULT_SANDBOX=container,VAULT_HTTPS=1,VAULT_ADMIN_KEY=<key>,VAULT_SESSION_SECRET=<secret>,GEMINI_API_KEY=<key>"
+```
+
+### Option 3: Railway, Render, or Fly.io
 
 1. Connect this GitHub repository and deploy using the included [Dockerfile](Dockerfile).
 2. Attach a persistent volume mounted at `/data`.

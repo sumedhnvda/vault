@@ -26,6 +26,8 @@ from importer import (
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.getenv("VAULT_DATA", ROOT / ".vault"))
 DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+STORAGE = Path(os.getenv("VAULT_STORAGE", DATA))
+STORAGE.mkdir(parents=True, exist_ok=True)
 
 
 def secret(name):
@@ -43,7 +45,7 @@ app = Flask(__name__, static_folder=None)
 if os.getenv("VAULT_HTTPS") == "1":
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config.update(
-    SECRET_KEY=secret("session-secret"),
+    SECRET_KEY=os.getenv("VAULT_SESSION_SECRET") or secret("session-secret"),
     MAX_CONTENT_LENGTH=LIMIT + 1000000,
     SESSION_COOKIE_SAMESITE="Strict",
     SESSION_COOKIE_HTTPONLY=True,
@@ -56,6 +58,8 @@ app.config.update(
 def db():
     if "db" not in g:
         g.db = sqlite3.connect(DATA / "vault.db", timeout=10)
+        g.db.execute("pragma journal_mode=wal")
+        g.db.execute("pragma busy_timeout=5000")
         g.db.execute("pragma foreign_keys=on")
     return g.db
 
@@ -69,7 +73,7 @@ def close_db(_):
 def store(pid, data, published=False, created=None, assets=None):
     meta, files, images = data
     if assets:
-        base = (DATA / "assets" / pid).resolve()
+        base = (STORAGE / "assets" / pid).resolve()
         base.mkdir(parents=True, exist_ok=True)
         for rel, raw in assets.items():
             target = (base / models.clean_relpath(rel)).resolve()
@@ -259,7 +263,7 @@ def upload():
                             spec,
                             {},
                             img_map,
-                            asset_dir=DATA / "assets" / pid,
+                            asset_dir=STORAGE / "assets" / pid,
                         )
                         preview_out = []
                         for item in run_items[:6]:
@@ -328,7 +332,7 @@ def detail(pid):
     if request.method == "DELETE":
         with db():
             db().execute("delete from projects where id=?", (pid,))
-        models.clear_project_storage(DATA, pid)
+        models.clear_project_storage(STORAGE, pid)
         return {"ok": True}
     if request.method == "PATCH":
         changes = request.json
@@ -348,7 +352,7 @@ def detail(pid):
             new_map = {m["path"]: m["url"] for m in validated}
             for old_path, old_url in old_map.items():
                 if new_map.get(old_path) != old_url:
-                    cached = models.cached_file(DATA, pid, old_path)
+                    cached = models.cached_file(STORAGE, pid, old_path)
                     if cached.is_file():
                         cached.unlink(missing_ok=True)
             meta["models"] = validated
@@ -406,7 +410,7 @@ def detail(pid):
     spec = demo.form_for(
         files, meta.get("entry"), meta.get("sampleImage"), known_models=known_models
     )
-    model_status = models.status_for(DATA, pid, meta.get("models", []))
+    model_status = models.status_for(STORAGE, pid, meta.get("models", []))
     meta.pop("designDraft", None)
     if not session.get("admin"):
         meta.pop("designError", None)
@@ -479,7 +483,7 @@ def download_models(pid):
     configs = meta.get("models", [])
     if not configs:
         return {"models": []}
-    return {"models": models.ensure_models(DATA, pid, configs)}
+    return {"models": models.ensure_models(STORAGE, pid, configs)}
 
 
 @app.post("/api/projects/<pid>/run")
@@ -499,11 +503,11 @@ def run_demo(pid):
     if not admin and not meta.get("live", False):
         abort(403)
     linked = meta.get("models", [])
-    if linked and not models.all_cached(DATA, pid, linked):
+    if linked and not models.all_cached(STORAGE, pid, linked):
         return {
             "error": "Download the required model weights before running this demo."
         }, 409
-    models.touch_cached(DATA, pid, linked)
+    models.touch_cached(STORAGE, pid, linked)
     if request.content_length and request.content_length > 9 * 1024**2:
         raise ImportProblem("Use an image smaller than 8 MB.")
     entry = meta.get("entry")
@@ -536,8 +540,8 @@ def run_demo(pid):
             values,
             images,
             photo,
-            asset_dir=DATA / "assets" / pid,
-            model_dir=models.project_model_dir(DATA, pid),
+            asset_dir=STORAGE / "assets" / pid,
+            model_dir=models.project_model_dir(STORAGE, pid),
         )
     }
 

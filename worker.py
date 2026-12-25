@@ -41,7 +41,9 @@ def limits():
 
 
 def run(data):
-    sys.path.insert(0, "/packages")
+    packages_dir = os.environ.get("VAULT_PACKAGES_DIR", "/packages")
+    work_base = Path(os.environ.get("VAULT_WORK_DIR", "/tmp"))
+    sys.path.insert(0, packages_dir)
     import cv2
     import numpy as np
     from PIL import Image
@@ -49,8 +51,8 @@ def run(data):
     cv2.setNumThreads(1)
     warnings.simplefilter("ignore")
     items = []
-    root = Path("/tmp/project")
-    root.mkdir()
+    root = work_base / "project"
+    root.mkdir(parents=True, exist_ok=True)
     spec = data["spec"]
     path = root / spec["entry"]
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -62,8 +64,12 @@ def run(data):
         file = root / name
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(base64.b64decode(raw))
-    # Symlink read-only bundled assets and cached external models into /tmp/project
-    for mount in (Path("/assets"), Path("/models")):
+    # Symlink read-only bundled assets and cached external models into project dir
+    mounts = [
+        Path(os.environ.get("VAULT_ASSET_DIR", "/assets")),
+        Path(os.environ.get("VAULT_MODEL_DIR", "/models")),
+    ]
+    for mount in mounts:
         if not mount.is_dir():
             continue
         for src in mount.rglob("*"):
@@ -79,10 +85,11 @@ def run(data):
     sys.argv = [path.name]
     params = data["params"]
     photo = None
+    visitor_photo = str(work_base / "visitor.png")
     if data["photo"]:
         photo = Image.open(io.BytesIO(base64.b64decode(data["photo"]))).convert("RGB")
         photo.thumbnail((1280, 1280))
-        photo.save("/tmp/visitor.png")
+        photo.save(visitor_photo)
     if spec.get("media") and photo is None:
         raise ValueError("Choose an image first.")
 
@@ -151,7 +158,7 @@ def run(data):
 
         def replace(src):
             return (
-                "/tmp/visitor.png"
+                visitor_photo
                 if isinstance(src, (str, Path)) and (not primary or str(src) == primary)
                 else src
             )
@@ -216,7 +223,7 @@ def run(data):
             if "imageArg" in spec:
                 name = spec["imageArg"]
                 args[name] = (
-                    "/tmp/visitor.png"
+                    visitor_photo
                     if name == "image_path"
                     else (
                         np.asarray(photo)[:, :, ::-1].copy()

@@ -507,6 +507,22 @@ def test_bundled_and_external_model_download_flow(client, monkeypatch):
     ).exists()
 
 
+def test_container_sandbox_mode(monkeypatch):
+    import demo
+
+    monkeypatch.setenv("VAULT_SANDBOX", "container")
+    if not demo.available():
+        pytest.skip("Requires local runtime")
+    monkeypatch.setenv("VAULT_TEST_SENTINEL", "private")
+    files = [
+        {
+            "path": "test.py",
+            "text": "import os, numpy, cv2, sklearn, torch\nassert 'VAULT_TEST_SENTINEL' not in os.environ\nprint(int(torch.arange(5).sum()))\n",
+        }
+    ]
+    assert demo.run(files, demo.form_for(files), {}, {}) == [{"text": "10"}]
+
+
 def test_isolated_notebook(client, monkeypatch):
     import demo
 

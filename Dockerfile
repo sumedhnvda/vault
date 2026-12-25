@@ -6,22 +6,28 @@ COPY public ./public
 COPY src ./src
 RUN npm ci && npm run build
 
-# Stage 2: Python runtime + isolated Bubblewrap sandbox
+# Stage 2: Python runtime + isolated sandbox + Litestream for Cloud Run GCS SQLite replication
 FROM python:3.13-slim
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bubblewrap \
+    ca-certificates \
+    curl \
     libseccomp2 \
     libgomp1 \
     libglib2.0-0 \
+    && curl -fsSL https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-amd64.tar.gz \
+       | tar -xz -C /usr/local/bin \
+    && chmod +x /usr/local/bin/litestream \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt runtime-requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt \
     && pip install --no-cache-dir --target /app/.runtime -r runtime-requirements.txt
 
-COPY app.py demo.py designer.py importer.py models.py worker.py ./
+COPY app.py demo.py designer.py importer.py models.py worker.py entrypoint.sh ./
+RUN chmod +x /app/entrypoint.sh
 COPY --from=frontend /app/dist ./dist
 
 ENV VAULT_DATA=/data \
@@ -31,4 +37,4 @@ ENV VAULT_DATA=/data \
 VOLUME ["/data"]
 EXPOSE 5080
 
-CMD ["sh", "-c", "gunicorn --bind 0.0.0.0:${PORT:-5080} --workers 1 --threads 4 --timeout 120 app:app"]
+ENTRYPOINT ["/app/entrypoint.sh"]
