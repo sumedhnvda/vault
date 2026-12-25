@@ -380,6 +380,9 @@ try {
   );
   await link("@maker-lab");
   await role("heading", "Maker Lab").waitFor();
+  assert.equal(await role("link", "Studio").count(), 0);
+  assert.equal(await role("link", "Explore").count(), 0);
+  assert.equal(await role("button", "Copy Vault link").count(), 0);
   assert.equal(await page.locator("article").count(), 1);
   assert.ok(
     await page.evaluate(() => document.body.scrollWidth <= innerWidth),

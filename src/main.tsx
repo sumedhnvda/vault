@@ -29,7 +29,6 @@ import {
   type Creator,
   Avatar,
   CreatorLink,
-  ShareVault,
 } from "./common";
 const Admin = lazy(() => import("./Admin"));
 const loadReader = () => import("./Reader");
@@ -190,16 +189,18 @@ function App() {
       </a>
       <header>
         <div className="wrap top">
-          <Link to="/" className="brand">
+          <Link to={handle ? "/@" + handle : "/"} className="brand">
             <img src="/vault.svg" alt="" />
             Vault
           </Link>
-          <nav onClick={reset}>
-            <Link to="/" className={path === "/" ? "active" : ""}>
-              <LibraryBig />
-              Explore
-            </Link>
-          </nav>
+          {!handle && (
+            <nav onClick={reset}>
+              <Link to="/" className={path === "/" ? "active" : ""}>
+                <LibraryBig />
+                Explore
+              </Link>
+            </nav>
+          )}
           <div className="row actions">
             <button
               type="button"
@@ -210,16 +211,20 @@ function App() {
             >
               {dark ? <Sun /> : <Moon />}
             </button>
-            <i aria-hidden="true" />
-            <Link
-              className={"btn admin" + (studioLink ? "" : " primary")}
-              to="/studio"
-              title="Studio"
-              aria-label={studioLink ? "Studio" : "Create your Vault"}
-            >
-              {studioLink ? <Settings2 /> : <ArrowUpRight />}
-              <span>{studioLink ? "Studio" : "Create your Vault"}</span>
-            </Link>
+            {!handle && (
+              <>
+                <i aria-hidden="true" />
+                <Link
+                  className={"btn admin" + (studioLink ? "" : " primary")}
+                  to="/studio"
+                  title="Studio"
+                  aria-label={studioLink ? "Studio" : "Create your Vault"}
+                >
+                  {studioLink ? <Settings2 /> : <ArrowUpRight />}
+                  <span>{studioLink ? "Studio" : "Create your Vault"}</span>
+                </Link>
+              </>
+            )}
           </div>
         </div>
       </header>
@@ -255,7 +260,6 @@ function App() {
                       {base.length === 1 ? "project" : "projects"}
                     </p>
                   </div>
-                  <ShareVault handle={data.owner.handle} />
                 </div>
               ) : (
                 <div>
@@ -355,11 +359,11 @@ function App() {
                   <button className="btn" onClick={reset}>
                     Clear filters
                   </button>
-                ) : (
-                  <Link className="btn" to={handle ? "/" : "/studio"}>
-                    {handle ? "Explore projects" : "Open Studio"}
+                ) : !handle ? (
+                  <Link className="btn" to="/studio">
+                    Open Studio
                   </Link>
-                )}
+                ) : null}
               </div>
             )}
           </>

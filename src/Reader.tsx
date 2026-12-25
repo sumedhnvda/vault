@@ -250,9 +250,12 @@ export default function Reader({
     <div className="reader">
       {!preview && (
         <div className="row between">
-          <Link className="back" to="/">
+          <Link
+            className="back"
+            to={p.ownerHandle ? "/@" + p.ownerHandle : "/"}
+          >
             <ArrowLeft />
-            Explore
+            {p.ownerName || "Explore"}
           </Link>
           <div className="row">
             {p.canEdit && (
