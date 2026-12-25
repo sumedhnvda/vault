@@ -1,0 +1,12 @@
+.venv/
+.vault/
+.env*
+!.env.example
+__pycache__/
+.pytest_cache/
+dist/
+node_modules/
+*.log
+.ruff_cache/
+.runtime/
+.models/

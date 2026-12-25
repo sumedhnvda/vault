@@ -1,0 +1,14 @@
+.git/
+.venv/
+.vault/
+.env
+.env.*
+!.env.example
+.runtime/
+.models/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+node_modules/
+dist/
+*.log

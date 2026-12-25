@@ -1,0 +1,37 @@
+services:
+  vault:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      VAULT_DATA: /data
+      VAULT_HTTPS: "1"
+      PORT: "5080"
+    volumes:
+      - vault_data:/data
+    # Required for Bubblewrap user-namespace isolation inside Docker containers
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    cap_add:
+      - SYS_ADMIN
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - vault
+    environment:
+      VAULT_DOMAIN: ${VAULT_DOMAIN:-vault.sumedhnavuda.com}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  vault_data:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,354 @@
+"""Build an input form from approved project code and run it in a separate namespace."""
+
+import ast
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+from importer import ImportProblem
+
+ROOT = Path(__file__).resolve().parent
+SLOTS = threading.BoundedSemaphore(2)
+
+# Names with a natural, safe range get a slider. Other numbers stay editable.
+RANGES = {
+    "n_clusters": (2, 10, 1, "Number of groups"),
+    "n_neighbors": (1, 30, 1, "Neighbors to compare"),
+    "colors": (2, 32, 1, "Number of colors"),
+    "confidence": (0.05, 0.99, 0.01, "Minimum confidence"),
+    "noise": (0, 1, 0.01, "Noise level"),
+    "test_size": (0.05, 0.8, 0.05, "Fraction for testing"),
+    "max_depth": (1, 30, 1, "Tree depth"),
+    "epochs": (1, 100, 1, "Training rounds"),
+    "threshold": (0, 255, 1, "Threshold"),
+}
+
+
+def sources(f):
+    return (
+        [c["source"] for c in f["cells"] if c["kind"] == "code"]
+        if "cells" in f
+        else [f.get("text", "")]
+    )
+
+
+def form_for(files, entry=None, fallback_example=None):
+    choices = [f for f in files if f["path"].lower().endswith((".py", ".ipynb"))]
+    default = next(
+        (f for f in choices if Path(f["path"]).name == "demo.py"), choices[0]
+    )
+    f = next((f for f in choices if f["path"] == entry), default)
+    fields = []
+    spec = dict(entry=f["path"], fields=fields)
+
+    def add(name, value, kind="variable", **extra):
+        if (
+            len(fields) >= 10
+            or name.startswith("_")
+            or any(field["name"] == name for field in fields)
+        ):
+            return
+        label = name.replace("_", " ").strip().capitalize()
+        item = dict(name=name, label=label, value=value, kind=kind, **extra)
+        if type(value) in (int, float):
+            if not abs(value) <= 1e9:
+                return
+            item["type"] = "number"
+            if name.lower() in RANGES:
+                lo, hi, step, title = RANGES[name.lower()]
+                if lo <= value <= hi and (step < 1 or type(value) == int):
+                    item.update(type="range", min=lo, max=hi, step=step, label=title)
+        elif isinstance(value, bool):
+            item["type"] = "checkbox"
+        elif isinstance(value, str) and len(value) <= 600:
+            item.setdefault("type", "text")
+        else:
+            return
+        fields.append(item)
+
+    blocks = []
+    for source in sources(f):
+        try:
+            blocks.append(ast.parse(re.sub(r"(?m)^[ \t]*[%!].*$", "", source)))
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+    # An explicit demo function takes priority over inferred notebook inputs.
+    funcs = [
+        node
+        for tree in blocks
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    ]
+    func = next((n for n in funcs if n.name == "demo"), None)
+    if (
+        not func
+        and len(funcs) == 1
+        and all(
+            isinstance(n, (ast.FunctionDef, ast.Import, ast.ImportFrom, ast.Expr))
+            and not isinstance(getattr(n, "value", None), ast.Call)
+            for tree in blocks
+            for n in tree.body
+        )
+    ):
+        func = funcs[0]
+    if func and not func.args.posonlyargs:
+        spec["function"] = func.name
+        args = func.args.args
+        defs = [None] * (len(args) - len(func.args.defaults)) + func.args.defaults
+        for arg, val in zip(args, defs):
+            typ = getattr(arg.annotation, "id", "")
+            name = arg.arg
+            if name in ("image", "img", "image_path", "drawing"):
+                spec["media"] = "drawing" if name == "drawing" else "image"
+                spec["imageArg"] = name
+                continue
+            if val is None:
+                add(
+                    name,
+                    {"int": 1, "float": 1.0, "bool": False, "str": ""}.get(
+                        typ, 1 if name in ("x", "y", "a", "b", "n") else ""
+                    ),
+                    "argument",
+                )
+            elif isinstance(val, ast.Constant):
+                add(name, val.value, "argument")
+        spec["help"] = (ast.get_docstring(func) or "")[:500]
+    else:
+        for ci, tree in enumerate(blocks):
+            for n in tree.body:
+                if isinstance(n, (ast.Assign, ast.AnnAssign)):
+                    name = getattr(
+                        n.targets[0] if isinstance(n, ast.Assign) else n.target,
+                        "id",
+                        "",
+                    )
+                    if not name:
+                        continue
+                    if isinstance(n.value, ast.Constant):
+                        v = n.value.value
+                        if isinstance(v, str) and (
+                            "/" in v or re.search(r"\.\w{1,6}$", v) or len(v) > 180
+                        ):
+                            continue
+                        if name.lower() not in (
+                            "seed",
+                            "random_state",
+                            "device",
+                            "path",
+                            "filename",
+                            "model_name",
+                        ):
+                            add(name, v)
+            for n in ast.walk(tree):
+                if not isinstance(n, ast.Call):
+                    continue
+                method = getattr(n.func, "attr", None)
+                if method == "imread" or (
+                    method == "open" and getattr(n.func.value, "id", "") == "Image"
+                ):
+                    spec["media"] = "image"
+                    if (
+                        n.args
+                        and isinstance(n.args[0], ast.Constant)
+                        and isinstance(n.args[0].value, str)
+                    ):
+                        spec.setdefault("imageName", n.args[0].value)
+                if isinstance(n.func, ast.Name) and n.func.id == "input":
+                    label = getattr(n.args[0], "value", "") if n.args else ""
+                    add(
+                        f"input_{len(fields) + 1}",
+                        "",
+                        "prompt",
+                        prompt=str(label)[:100].strip(": "),
+                    )
+                for kw in n.keywords:
+                    if kw.arg in RANGES and isinstance(kw.value, ast.Constant):
+                        add(kw.arg, kw.value.value, "keyword")
+    if spec.get("media") == "image":
+        photos = [file for file in files if "image" in file]
+        order = [
+            spec.get("imageName"),
+            "street.png",
+            "input.png",
+            "input.jpg",
+            "cover.png",
+        ]
+        for photo in sorted(
+            photos,
+            key=lambda x: (
+                order.index(Path(x["path"]).name)
+                if Path(x["path"]).name in order
+                else 99
+            ),
+        ):
+            spec["example"] = photo["image"]
+            break
+        if "example" not in spec and fallback_example is not None:
+            spec["example"] = str(fallback_example)
+    return spec
+
+
+def available():
+    return (
+        sys.platform == "linux"
+        and bool(shutil.which("bwrap"))
+        and (ROOT / ".runtime" / "numpy").is_dir()
+        and os.getenv("VAULT_RUN", "1") == "1"
+    )
+
+
+def command():
+    args = [
+        "bwrap",
+        "--unshare-all",
+        "--unshare-user",
+        "--new-session",
+        "--die-with-parent",
+        "--disable-userns",
+        "--cap-drop",
+        "ALL",
+        "--clearenv",
+        "--ro-bind",
+        sys.base_prefix,
+        "/python",
+        "--ro-bind",
+        str(ROOT / ".runtime"),
+        "/packages",
+        "--ro-bind",
+        str(ROOT / "worker.py"),
+        "/worker.py",
+        "--ro-bind",
+        "/usr/lib64",
+        "/usr/lib64",
+        "--symlink",
+        "usr/lib64",
+        "/lib64",
+        "--ro-bind",
+        "/usr/lib",
+        "/usr/lib",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--ro-bind-try",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.cache",
+        "--ro-bind-try",
+        str(ROOT / ".models"),
+        "/models",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--size",
+        "134217728",
+        "--tmpfs",
+        "/tmp",
+        "--remount-ro",
+        "/",
+        "--remount-ro",
+        "/dev",
+        "--chdir",
+        "/tmp",
+    ]
+    for key, value in dict(
+        HOME="/tmp",
+        MPLBACKEND="Agg",
+        OMP_NUM_THREADS="1",
+        MKL_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+        NUMEXPR_NUM_THREADS="1",
+        LANG="C.UTF-8",
+    ).items():
+        args.extend(["--setenv", key, value])
+    return [*args, "/python/bin/python3", "-ISB", "/worker.py"]
+
+
+def run(files, spec, values, images, photo=None):
+    if not available():
+        raise ImportProblem("Live runs are disabled on this server.")
+    if not isinstance(values, dict):
+        raise ImportProblem("Invalid inputs.")
+    params = {}
+    for field in spec["fields"]:
+        name = field["name"]
+        v = values.get(name, field["value"])
+        if field["type"] in ("number", "range"):
+            if type(v) not in (int, float) or not field.get(
+                "min", -1e9
+            ) <= v <= field.get("max", 1e9):
+                raise ImportProblem("Check the number for " + field["label"] + ".")
+        elif type(v) != type(field["value"]) or (isinstance(v, str) and len(v) > 2000):
+            raise ImportProblem("Check the value for " + field["label"] + ".")
+        params[name] = v
+    if not SLOTS.acquire(blocking=False):
+        raise ImportProblem("Two demos are running. Try again in a moment.")
+    try:
+
+        def encode(raw):
+            return base64.b64encode(raw).decode() if raw else None
+
+        project = {f["path"]: f["text"] for f in files if "text" in f}
+        media = {f["path"]: encode(images[f["image"]]) for f in files if "image" in f}
+        target = next(f for f in files if f["path"] == spec["entry"])
+        payload = dict(
+            project=project,
+            media=media,
+            spec=spec,
+            params=params,
+            blocks=sources(target),
+            notebook="cells" in target,
+            photo=encode(photo or images.get(spec.get("example"))),
+        )
+        with tempfile.TemporaryFile() as out:
+            try:
+                result = subprocess.run(
+                    command(),
+                    input=json.dumps(payload).encode(),
+                    stdout=out,
+                    stderr=subprocess.DEVNULL,
+                    env={"PATH": "/usr/bin:/bin"},
+                    timeout=24,
+                )
+            except subprocess.TimeoutExpired:
+                raise ImportProblem(
+                    "This project exceeded the 24 second limit. Try a smaller input."
+                ) from None
+            if result.returncode or out.tell() > 8 * 1024 * 1024:
+                raise ImportProblem(
+                    "The isolated run stopped. Check the runtime and project size."
+                )
+            out.seek(0)
+            try:
+                report = json.load(out)
+                if not isinstance(report, dict):
+                    raise ValueError
+                if isinstance(report.get("error"), str):
+                    raise ImportProblem(report["error"][:350])
+                items = report["items"]
+                if not isinstance(items, list):
+                    raise ValueError
+                return [
+                    {"text": o["text"][:10000]}
+                    if isinstance(o.get("text"), str)
+                    else {"png": o["png"]}
+                    for o in items[:16]
+                    if isinstance(o, dict)
+                    and (
+                        isinstance(o.get("text"), str) or isinstance(o.get("png"), str)
+                    )
+                ]
+            except (KeyError, ValueError, RecursionError) as e:
+                if isinstance(e, ImportProblem):
+                    raise
+                raise ImportProblem(
+                    "This run did not produce a readable result."
+                ) from None
+    finally:
+        SLOTS.release()

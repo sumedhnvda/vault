@@ -1,0 +1,243 @@
+"""Run only inside the temporary Bubblewrap namespace created by demo.py."""
+
+import ast
+import base64
+import builtins
+import contextlib
+import ctypes
+import errno
+import io
+import json
+import os
+import re
+import resource
+import sys
+import warnings
+from pathlib import Path
+
+
+def limits():
+    for name, cap in (
+        ("CPU", 18),
+        ("AS", 2 * 1024**3),
+        ("FSIZE", 8 * 1024**2),
+        ("NOFILE", 96),
+        ("CORE", 0),
+    ):
+        resource.setrlimit(getattr(resource, "RLIMIT_" + name), (cap, cap))
+    # No new programs, processes or networking. Fail closed if unavailable.
+    lib = ctypes.CDLL("libseccomp.so.2")
+    lib.seccomp_init.restype = ctypes.c_void_p
+    ctx = ctypes.c_void_p(lib.seccomp_init(0x7FFF0000))
+    if not ctx.value:
+        raise RuntimeError("No syscall filter")
+    for name in "fork vfork clone clone3 execve execveat ptrace process_vm_readv process_vm_writev socket socketpair mount unshare setns bpf io_uring_setup userfaultfd keyctl perf_event_open".split():
+        nr = lib.seccomp_syscall_resolve_name(name.encode())
+        if nr >= 0 and lib.seccomp_rule_add(ctx, 0x50000 | errno.EPERM, nr, 0):
+            raise RuntimeError("Filter setup failed")
+    if lib.seccomp_load(ctx):
+        raise RuntimeError("No syscall filter")
+    lib.seccomp_release(ctx)
+
+
+def run(data):
+    sys.path.insert(0, "/packages")
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    cv2.setNumThreads(1)
+    warnings.simplefilter("ignore")
+    items = []
+    root = Path("/tmp/project")
+    root.mkdir()
+    spec = data["spec"]
+    path = root / spec["entry"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for name, text in data["project"].items():
+        file = root / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+    for name, raw in data["media"].items():
+        file = root / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(base64.b64decode(raw))
+    os.chdir(path.parent)
+    sys.path[:0] = [str(path.parent), str(root)]
+    sys.argv = [path.name]
+    params = data["params"]
+    photo = None
+    if data["photo"]:
+        photo = Image.open(io.BytesIO(base64.b64decode(data["photo"]))).convert("RGB")
+        photo.thumbnail((1280, 1280))
+        photo.save("/tmp/visitor.png")
+    if spec.get("media") and photo is None:
+        raise ValueError("Choose an image first.")
+
+    def picture(im):
+        if len(items) >= 16:
+            return
+        im.thumbnail((1280, 1000))
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        items.append({"png": base64.b64encode(buf.getvalue()).decode()})
+
+    def show(v, bgr=False):
+        if v is None:
+            return
+        if isinstance(v, Image.Image):
+            picture(v)
+            return
+        if (
+            isinstance(v, np.ndarray)
+            and v.ndim in (2, 3)
+            and v.dtype == np.uint8
+            and (v.ndim == 2 or v.shape[2] in (3, 4))
+        ):
+            picture(
+                Image.fromarray(
+                    cv2.cvtColor(v, cv2.COLOR_BGR2RGB) if bgr and v.ndim == 3 else v
+                )
+            )
+        elif isinstance(v, dict):
+            for k, item in list(v.items())[:10]:
+                show(f"{k}: {item}")
+        elif isinstance(v, tuple) and any(
+            isinstance(x, (Image.Image, np.ndarray)) for x in v
+        ):
+            for item in v[:8]:
+                show(item)
+        elif not type(v).__module__.startswith("matplotlib") and not re.match(
+            r"^\[?<matplotlib\.", str(v)
+        ):
+            if str(v).strip():
+                items.append({"text": str(v).strip()[:10000]})
+
+    def figures(*args, **kwargs):
+        plt = sys.modules.get("matplotlib.pyplot")
+        if not plt:
+            return
+        for num in plt.get_fignums()[:5]:
+            fig = plt.figure(num)
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", dpi=110)
+            plt.close(num)
+            picture(Image.open(buf))
+
+    if any("matplotlib" in block or "seaborn" in block for block in data["blocks"]):
+        import matplotlib.pyplot as plt
+
+        plt.show = figures
+    cv2.imshow = lambda title, image, *args: show(image, True)
+    cv2.waitKey = lambda *args: 27
+    cv2.destroyAllWindows = lambda: None
+    Image.Image.show = lambda self, *a, **kw: picture(self)
+    if spec.get("media") == "image" and not spec.get("imageArg"):
+        read = cv2.imread
+        op = Image.open
+        primary = spec.get("imageName")
+
+        def replace(src):
+            return (
+                "/tmp/visitor.png"
+                if isinstance(src, (str, Path)) and (not primary or str(src) == primary)
+                else src
+            )
+
+        cv2.imread = lambda src, *a, **kw: read(replace(src), *a, **kw)
+        Image.open = lambda src, *a, **kw: op(replace(src), *a, **kw)
+
+    def chosen(kind):
+        return {
+            f["name"]: params[f["name"]] for f in spec["fields"] if f["kind"] == kind
+        }
+
+    prompts = iter(chosen("prompt").values())
+    builtins.input = lambda *args: next(prompts, "")
+    variables = chosen("variable")
+    keywords = chosen("keyword")
+
+    class Tune(ast.NodeTransformer):
+        def visit_keyword(self, node):
+            if node.arg in keywords and isinstance(node.value, ast.Constant):
+                node.value = ast.Constant(keywords[node.arg])
+            return node
+
+    scope = {
+        "__name__": "__main__" if not spec.get("function") else "vault_demo",
+        "__file__": str(path),
+        "display": show,
+    }
+    before = {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
+
+    def flush():
+        show(log.getvalue())
+        log.truncate(0)
+        log.seek(0)
+
+    with contextlib.redirect_stdout(io.StringIO()) as log:
+        for source in data["blocks"]:
+            source = re.sub(r"(?m)^[ \t]*[%!].*$", "", source)
+            tree = Tune().visit(ast.parse(source))
+            for n in tree.body:
+                if isinstance(n, (ast.Assign, ast.AnnAssign)):
+                    key = getattr(
+                        n.targets[0] if isinstance(n, ast.Assign) else n.target,
+                        "id",
+                        "",
+                    )
+                    if key in variables and isinstance(n.value, ast.Constant):
+                        n.value = ast.Constant(variables.pop(key))
+            if (
+                data["notebook"]
+                and tree.body
+                and isinstance(tree.body[-1], ast.Expr)
+                and not source.rstrip().endswith(";")
+            ):
+                last = tree.body[-1]
+                last.value = ast.Call(ast.Name("display", ast.Load()), [last.value], [])
+            exec(compile(ast.fix_missing_locations(tree), path.name, "exec"), scope)
+            flush()
+            figures()
+        if spec.get("function"):
+            args = chosen("argument")
+            if "imageArg" in spec:
+                name = spec["imageArg"]
+                args[name] = (
+                    "/tmp/visitor.png"
+                    if name == "image_path"
+                    else (
+                        np.asarray(photo)[:, :, ::-1].copy()
+                        if name in ("img", "image") and "cv2" in scope
+                        else photo
+                    )
+                )
+            result = scope[spec["function"]](**args)
+            flush()
+            show(result, "cv2" in scope)
+            figures()
+        for file in root.rglob("*"):
+            if (
+                file.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+                and file.is_file()
+                and before.get(file) != file.stat().st_mtime_ns
+            ):
+                picture(Image.open(io.BytesIO(file.read_bytes())))
+    return {"items": items[:16]}
+
+
+if __name__ == "__main__":
+    limits()
+    try:
+        result = run(json.load(sys.stdin))
+    except ModuleNotFoundError as exc:
+        result = {
+            "error": f"This project needs {exc.name}, which is missing from the demo runtime."
+        }
+    except FileNotFoundError as exc:
+        result = {
+            "error": f"Missing project file: {exc.filename}. Include the data with the project."
+        }
+    except BaseException as exc:
+        result = {"error": f"{type(exc).__name__}: {str(exc)[:280]}"}
+    print(json.dumps(result))

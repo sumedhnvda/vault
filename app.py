@@ -1,0 +1,473 @@
+import base64
+import json
+import os
+import secrets
+import sqlite3
+import time
+from datetime import timedelta
+from pathlib import Path
+
+from flask import Flask, abort, g, request, send_from_directory, session
+from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
+
+import demo
+import designer
+from importer import CATEGORIES, LIMIT, ImportProblem, analyze, fetch_notebook, raster
+
+ROOT = Path(__file__).resolve().parent
+DATA = Path(os.getenv("VAULT_DATA", ROOT / ".vault"))
+DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def secret(name):
+    path = DATA / name
+    if not path.exists():
+        with open(
+            path, "x", opener=lambda p, flags: os.open(p, flags, 0o600)
+        ) as handle:
+            handle.write(secrets.token_urlsafe(32) + "\n")
+    return path.read_text().strip()
+
+
+ADMIN = os.getenv("VAULT_ADMIN_KEY") or secret("admin-key")
+app = Flask(__name__, static_folder=None)
+if os.getenv("VAULT_HTTPS") == "1":
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+app.config.update(
+    SECRET_KEY=secret("session-secret"),
+    MAX_CONTENT_LENGTH=LIMIT + 1000000,
+    SESSION_COOKIE_SAMESITE="Strict",
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SECURE=os.getenv("VAULT_HTTPS") == "1",
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+    MAX_FORM_PARTS=1600,
+)
+
+
+def db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DATA / "vault.db", timeout=10)
+        g.db.execute("pragma foreign_keys=on")
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(_):
+    if "db" in g:
+        g.db.close()
+
+
+def store(pid, data, published=False, created=None):
+    meta, files, images = data
+    with db():
+        db().execute(
+            "insert into projects values(?,?,?,?,?)",
+            (
+                pid,
+                created or time.time(),
+                published,
+                json.dumps(meta),
+                json.dumps(files),
+            ),
+        )
+        db().executemany(
+            "insert into images values(?,?,?)",
+            [(pid, i, blob) for i, blob in enumerate(images)],
+        )
+
+
+def init():
+    db().executescript("""
+    create table if not exists projects (id text primary key, created real, published integer, meta text, files text);
+    create table if not exists images (pid text references projects on delete cascade, idx integer, image blob, primary key(pid,idx));
+    create table if not exists settings (key text primary key);
+    """)
+    if db().execute("select 1 from settings where key='initialized'").fetchone():
+        return
+    with db():
+        db().execute("insert into settings values ('initialized')")
+
+
+with app.app_context():
+    init()
+
+
+@app.before_request
+def guard():
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        if request.headers.get("X-Vault") != "1":
+            abort(403)
+        if (
+            not session.get("admin")
+            and request.path != "/api/login"
+            and request.endpoint != "run_demo"
+        ):
+            abort(401)
+
+
+@app.after_request
+def headers(response):
+    response.headers.update(
+        {
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:",
+        }
+    )
+    if request.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.errorhandler(HTTPException)
+def failure(e):
+    return {
+        "error": {
+            401: "Sign in again to continue.",
+            404: "This project is unavailable.",
+            413: "Upload up to 50 MB at once.",
+        }.get(e.code, e.description)
+    }, e.code
+
+
+@app.errorhandler(ImportProblem)
+def invalid(e):
+    return {"error": str(e)}, 400
+
+
+@app.post("/api/login")
+def login():
+    if not isinstance(request.json, dict):
+        abort(400)
+    value = request.json.get("key")
+    if (
+        not isinstance(value, str)
+        or not ADMIN
+        or not secrets.compare_digest(value.encode(), ADMIN.encode())
+    ):
+        return {"error": "That admin key doesn’t match."}, 401
+    session.clear()
+    session["admin"] = True
+    session.permanent = True
+    return {"ok": True}
+
+
+@app.post("/api/logout")
+def logout():
+    session.clear()
+    return {"ok": True}
+
+
+@app.get("/api/projects")
+def projects():
+    admin = bool(session.get("admin"))
+    rows = db().execute(
+        "select id, created, published, json_remove(meta,'$.design','$.designDraft','$.designError') from projects where published or ? order by created desc",
+        (admin,),
+    )
+    return {
+        "admin": admin,
+        "designer": bool(designer.key(DATA)) if admin else False,
+        "projects": [
+            dict(json.loads(meta), id=pid, created=created, published=bool(pub))
+            for pid, created, pub, meta in rows
+        ],
+    }
+
+
+def add_image(pid, meta, raw):
+    idx = int(meta.get("images", 0))
+    blob = raster(raw)
+    with db():
+        db().execute("insert into images values(?,?,?)", (pid, idx, blob))
+    meta["images"] = idx + 1
+    return str(idx)
+
+
+@app.post("/api/import")
+def upload():
+    link = request.form.get("url", "").strip()
+    if link:
+        data = [fetch_notebook(link)]
+    else:
+        data = ((file.filename, file.read()) for file in request.files.getlist("files"))
+    parsed = analyze(data)
+    parsed[0]["live"] = True
+    pid = secrets.token_hex(8)
+    store(pid, parsed)
+    meta, files, images = parsed
+    spec = demo.form_for(files)
+    changed = False
+    if designer.key(DATA) and request.form.get("design", "yes") != "no":
+        try:
+            page = designer.generate(DATA, files, meta, spec)
+            suggested = page.pop("suggested", {})
+            if suggested.get("title"):
+                meta["title"] = suggested["title"]
+            if suggested.get("summary"):
+                meta["summary"] = suggested["summary"]
+            if suggested.get("category") in CATEGORIES:
+                meta["category"] = suggested["category"]
+            meta["design"] = page
+            changed = True
+            # Auto-generate a realistic sample photo if a CV script was uploaded without one.
+            if (
+                spec.get("media") == "image"
+                and "example" not in spec
+                and suggested.get("samplePhotoPrompt")
+            ):
+                try:
+                    raw_sample = designer.generate_image(
+                        DATA, suggested["samplePhotoPrompt"], photo=True
+                    )
+                    sample_idx = add_image(pid, meta, raw_sample)
+                    meta["sampleImage"] = sample_idx
+                    spec["example"] = sample_idx
+                    if not meta.get("cover"):
+                        meta["cover"] = sample_idx
+                except ImportProblem:
+                    pass
+            # If no cover exists yet, capture a live plot output first or generate an AI cover.
+            if not meta.get("cover"):
+                if demo.available() and not spec.get("media"):
+                    try:
+                        img_map = {str(i): b for i, b in enumerate(images)}
+                        run_items = demo.run(files, spec, {}, img_map)
+                        preview_out = []
+                        for item in run_items[:6]:
+                            if item.get("png"):
+                                img_idx = add_image(
+                                    pid, meta, base64.b64decode(item["png"])
+                                )
+                                if not meta.get("cover"):
+                                    meta["cover"] = img_idx
+                                preview_out.append({"image": img_idx})
+                            elif item.get("text"):
+                                preview_out.append({"text": item["text"][:4000]})
+                        if preview_out:
+                            meta["previewOutputs"] = preview_out
+                    except ImportProblem:
+                        pass
+                if not meta.get("cover") and suggested.get("coverPrompt"):
+                    try:
+                        raw_cover = designer.generate_image(
+                            DATA, suggested["coverPrompt"], photo=False
+                        )
+                        meta["cover"] = add_image(pid, meta, raw_cover)
+                    except ImportProblem:
+                        pass
+        except ImportProblem as exc:
+            meta["designError"] = str(exc)
+            changed = True
+    if changed:
+        with db():
+            db().execute(
+                "update projects set meta=? where id=?", (json.dumps(meta), pid)
+            )
+    return {"id": pid}, 201
+
+
+@app.get("/api/projects/<pid>/images/<int:idx>")
+def image(pid, idx):
+    row = (
+        db()
+        .execute(
+            "select image from images join projects on pid=id where pid=? and idx=? and (published or ?)",
+            (pid, idx, bool(session.get("admin"))),
+        )
+        .fetchone()
+    )
+    if not row:
+        abort(404)
+    return row[0], 200, {"Content-Type": "image/webp"}
+
+
+@app.route("/api/projects/<pid>", methods=["GET", "PATCH", "DELETE"])
+def detail(pid):
+    row = (
+        db()
+        .execute(
+            "select created,published,meta,files from projects where id=? and (published or ?)",
+            (pid, bool(session.get("admin"))),
+        )
+        .fetchone()
+    )
+    if not row:
+        abort(404)
+    created, pub, meta, files = row
+    meta = json.loads(meta)
+    files = json.loads(files)
+    if request.method == "DELETE":
+        with db():
+            db().execute("delete from projects where id=?", (pid,))
+        return {"ok": True}
+    if request.method == "PATCH":
+        changes = request.json
+        if not isinstance(changes, dict):
+            abort(400)
+        for name, limit in [("title", 100), ("summary", 600)]:
+            value = changes.get(name, meta[name])
+            if not isinstance(value, str) or not 0 < len(value.strip()) <= limit:
+                raise ImportProblem(f"Enter a {name} of 1–{limit} characters.")
+            meta[name] = value.strip()
+        for key in ("tags", "category", "cover"):
+            if key in changes:
+                meta[key] = changes[key]
+        if "live" in changes:
+            if type(changes["live"]) is not bool:
+                abort(400)
+            meta["live"] = changes["live"]
+        if "entry" in changes:
+            if not any(
+                changes["entry"] == f["path"]
+                and f["path"].lower().endswith((".py", ".ipynb"))
+                for f in files
+            ):
+                abort(400)
+            meta["entry"] = changes["entry"]
+        if changes.get("useDesign") is False:
+            meta.pop("design", None)
+        elif changes.get("useDesign") is True and "designDraft" in meta:
+            meta["design"] = meta["designDraft"]
+        if (
+            "design" in meta
+            and meta["design"]["entry"]
+            != demo.form_for(files, meta.get("entry"), meta.get("sampleImage"))["entry"]
+        ):
+            meta.pop("design")
+        meta.pop("designDraft", None)
+        meta.pop("designError", None)
+        tags = meta["tags"]
+        pub = changes.get("published", bool(pub))
+        if (
+            type(pub) is not bool
+            or meta["category"] not in CATEGORIES
+            or meta["cover"] not in [""] + list(map(str, range(meta["images"])))
+            or not isinstance(tags, list)
+            or len(tags) > 10
+            or any(not isinstance(t, str) or len(t) > 50 for t in tags)
+        ):
+            raise ImportProblem("Check your category, cover and up to 10 tags.")
+        with db():
+            db().execute(
+                "update projects set meta=?,published=? where id=?",
+                (json.dumps(meta), pub, pid),
+            )
+    spec = demo.form_for(files, meta.get("entry"), meta.get("sampleImage"))
+    meta.pop("designDraft", None)
+    if not session.get("admin"):
+        meta.pop("designError", None)
+    return dict(
+        meta,
+        id=pid,
+        created=created,
+        published=bool(pub),
+        files=files,
+        demo=spec,
+        available=demo.available(),
+    )
+
+
+@app.post("/api/projects/<pid>/design")
+def regenerate(pid):
+    row = db().execute("select meta,files from projects where id=?", (pid,)).fetchone()
+    if not row:
+        abort(404)
+    if not isinstance(request.json, dict):
+        abort(400)
+    meta, files = map(json.loads, row)
+    spec = demo.form_for(files, request.json.get("entry"), meta.get("sampleImage"))
+    page = designer.generate(DATA, files, meta, spec, str(request.json.get("hint", "")))
+    page.pop("suggested", None)
+    with db():
+        db().execute(
+            "update projects set meta=json_set(meta,'$.designDraft',json(?)) where id=?",
+            (json.dumps(page), pid),
+        )
+    return page
+
+
+@app.post("/api/projects/<pid>/cover")
+def generate_cover(pid):
+    row = db().execute("select meta from projects where id=?", (pid,)).fetchone()
+    if not row:
+        abort(404)
+    meta = json.loads(row[0])
+    prompt = ""
+    if isinstance(request.json, dict):
+        prompt = str(request.json.get("prompt", "")).strip()[:360]
+    if not prompt:
+        prompt = f"{meta.get('title', 'Machine learning project')} — {meta.get('summary', '')}"
+    raw = designer.generate_image(DATA, prompt, photo=False)
+    idx = add_image(pid, meta, raw)
+    meta["cover"] = idx
+    with db():
+        db().execute("update projects set meta=? where id=?", (json.dumps(meta), pid))
+    return {"cover": idx, "images": meta["images"]}
+
+
+@app.post("/api/projects/<pid>/run")
+def run_demo(pid):
+    admin = bool(session.get("admin"))
+    row = (
+        db()
+        .execute(
+            "select meta,files from projects where id=? and (published or ?)",
+            (pid, admin),
+        )
+        .fetchone()
+    )
+    if not row:
+        abort(404)
+    meta, files = map(json.loads, row)
+    if not admin and not meta.get("live", False):
+        abort(403)
+    if request.content_length and request.content_length > 9 * 1024**2:
+        raise ImportProblem("Use an image smaller than 8 MB.")
+    entry = meta.get("entry")
+    if admin and request.form.get("entry"):
+        entry = request.form["entry"]
+    spec = demo.form_for(files, entry, meta.get("sampleImage"))
+    try:
+        values = json.loads(request.form.get("values", "{}"))
+    except (ValueError, RecursionError):
+        abort(400)
+    photo = None
+    if spec.get("media") and "photo" in request.files:
+        raw = request.files["photo"].read(8 * 1024**2 + 1)
+        if len(raw) > 8 * 1024**2:
+            raise ImportProblem("Use an image smaller than 8 MB.")
+        photo = raster(raw)
+    images = {
+        str(i): image
+        for i, image in db().execute("select idx,image from images where pid=?", (pid,))
+    }
+    return {"items": demo.run(files, spec, values, images, photo)}
+
+
+@app.get("/api/projects/<pid>/form")
+def preview_form(pid):
+    if not session.get("admin"):
+        abort(401)
+    row = db().execute("select meta,files from projects where id=?", (pid,)).fetchone()
+    if not row:
+        abort(404)
+    meta, files = map(json.loads, row)
+    return demo.form_for(files, request.args.get("entry"), meta.get("sampleImage"))
+
+
+@app.get("/")
+@app.get("/<path:path>")
+def site(path=""):
+    if path.startswith("api/"):
+        abort(404)
+    if path.startswith("assets/") or path == "vault.svg":
+        return send_from_directory(ROOT / "dist", path)
+    return send_from_directory(ROOT / "dist", "index.html")
+
+
+if __name__ == "__main__":
+    if not os.getenv("VAULT_ADMIN_KEY"):
+        print(f"Local admin key stored in {DATA / 'admin-key'}")
+    app.run(port=int(os.getenv("PORT", "5080")), host="127.0.0.1")
