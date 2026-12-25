@@ -362,9 +362,32 @@ export function CreatorLink({ p }: { p: Project }) {
   );
 }
 
+let shareOrigin: Promise<string> | undefined;
+function publicOrigin() {
+  if (/^(localhost|127\.0\.0\.1)$/i.test(location.hostname))
+    return Promise.resolve(location.origin);
+  return (shareOrigin ??= api("config")
+    .then((c) =>
+      typeof c.landingUrl === "string" && c.landingUrl.startsWith("https://")
+        ? c.landingUrl.replace(/\/+$/, "")
+        : location.origin,
+    )
+    .catch(() => location.origin));
+}
+
 export function ShareVault({ handle }: { handle: string }) {
   const [copied, confirm] = useState(false);
-  const url = location.origin + "/@" + handle;
+  const [base, setBase] = useState(location.origin);
+  useEffect(() => {
+    let active = true;
+    publicOrigin().then((origin) => {
+      if (active) setBase(origin);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+  const url = base + "/@" + handle;
   return (
     <button
       type="button"

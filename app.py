@@ -366,7 +366,7 @@ def config():
         "emailAuth": bool(FIREBASE),
         "adminKeyLogin": bool(ADMIN),
         "freeProjectLimit": 1,
-        "landingUrl": os.getenv("VAULT_LANDING_URL", "https://vault.sumedhnavuda.com"),
+        "landingUrl": os.getenv("VAULT_LANDING_URL", ""),
     }
 
 
