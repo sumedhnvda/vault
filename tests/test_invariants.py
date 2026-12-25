@@ -253,31 +253,44 @@ def test_invariant_safe_accent_wcag_aa_universal_grid():
 # Invariant 8: Owner Escalation & BYOK Key Isolation (auth.py + app.py)
 # ---------------------------------------------------------------------------
 def test_z3_invariant_owner_escalation_and_byok_isolation():
-    """Prove unverified emails never gain Pro/owner access and Free users never consume server Gemini key."""
+    """Prove unverified emails never gain Pro/owner access and Free users only get 1 initial hosted AI setup."""
     email_present, email_verified, in_owners = z3.Bools(
         "email_present email_verified in_owners"
     )
-    has_byok, byok_valid, has_server_key = z3.Bools(
-        "has_byok byok_valid has_server_key"
+    has_byok, byok_valid, has_server_key, is_import, free_setup_used = z3.Bools(
+        "has_byok byok_valid has_server_key is_import free_setup_used"
     )
     is_owner = z3.And(email_present, email_verified, in_owners)
     is_pro = is_owner
 
-    # gemini_key() policy:
-    # - If X-Gemini-Key header provided -> must be valid, uses BYOK (never server key)
-    # - Else -> uses server key iff plan == pro and server key configured
+    # Policy:
+    # - If X-Gemini-Key header provided -> must be valid, uses BYOK (never server key, never consumes free setup)
+    # - Else -> Pro uses server key on any endpoint; Free uses server key ONLY on initial import when not free_setup_used
     uses_byok = z3.And(has_byok, byok_valid)
-    uses_server = z3.And(z3.Not(has_byok), is_pro, has_server_key)
+    uses_server = z3.And(
+        z3.Not(has_byok),
+        has_server_key,
+        z3.Or(is_pro, z3.And(is_import, z3.Not(free_setup_used))),
+    )
+    consumes_free_setup = z3.And(
+        z3.Not(is_pro),
+        z3.Not(has_byok),
+        has_server_key,
+        is_import,
+        z3.Not(free_setup_used),
+    )
 
     for violation in (
         # Unverified email can NEVER become owner or pro
         z3.And(z3.Not(email_verified), z3.Or(is_owner, is_pro)),
         # Non-owner email can NEVER become pro
         z3.And(z3.Not(in_owners), is_pro),
-        # Free user can NEVER consume server Gemini key
-        z3.And(z3.Not(is_pro), uses_server),
-        # When BYOK header is sent, server key is NEVER used
-        z3.And(has_byok, uses_server),
+        # Free user can NEVER consume server Gemini key on AI edits (/design, /cover)
+        z3.And(z3.Not(is_pro), z3.Not(is_import), uses_server),
+        # Free user who already used their 1 free setup can NEVER consume server key again
+        z3.And(z3.Not(is_pro), free_setup_used, uses_server),
+        # When BYOK header is sent, server key is NEVER used and free setup is NEVER consumed
+        z3.And(has_byok, z3.Or(uses_server, consumes_free_setup)),
         # Invalid BYOK key is NEVER used
         z3.And(z3.Not(byok_valid), uses_byok),
     ):

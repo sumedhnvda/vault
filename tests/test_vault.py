@@ -801,15 +801,21 @@ def test_byok_request_scope_and_no_leaks(client, firebase, monkeypatch, caplog):
 
     monkeypatch.setattr(designer.httpx, "post", deny)
     c = firebase("free")
-    assert not c.get("/api/me").json["hasServerGemini"]
+    me_before = c.get("/api/me").json
+    assert not me_before["hasServerGemini"]
+    assert me_before["freeAiSetupAvailable"] is True
     assert client.get("/api/me").json["hasServerGemini"]
+    assert client.get("/api/me").json["freeAiSetupAvailable"] is False
     for bad in ("x" * 19, "x" * 201, "x" * 25 + " x", "x" * 24 + "é"):
         assert (
             c.post("/api/import", headers={**headers, "X-Gemini-Key": bad}).status_code
             == 400
         )
+    # First project setup gets 1 free hosted AI setup using server_key
     path = "/api/projects/" + upload(c, "test.py", b"print(3)").json["id"]
-    assert not calls
+    assert calls == [server_key]
+    assert c.get("/api/me").json["freeAiSetupAvailable"] is False
+    # Subsequent AI edits (/design, /cover) require BYOK key (never use server_key)
     custom = {**headers, "X-Gemini-Key": own_key}
     for endpoint in ("/design", "/cover"):
         assert c.post(path + endpoint, headers=headers, json={}).status_code == 400
@@ -817,14 +823,21 @@ def test_byok_request_scope_and_no_leaks(client, firebase, monkeypatch, caplog):
         assert response.status_code == 400 and own_key not in response.get_data(
             as_text=True
         )
-    assert calls == [own_key, own_key]
+    assert calls == [server_key, own_key, own_key]
+    # Deleting project and re-importing WITHOUT BYOK does NOT grant another free hosted setup
     c.delete(path, headers=headers)
+    assert c.get("/api/me").json["freeAiSetupAvailable"] is False
+    second_no_key = upload(c, "again.py", b"print(4)")
+    assert second_no_key.status_code == 201
+    assert calls == [server_key, own_key, own_key]
+    c.delete("/api/projects/" + second_no_key.json["id"], headers=headers)
+    # Re-importing WITH BYOK uses own_key and never leaks it
     result = c.post(
         "/api/import",
         headers=custom,
         data={"files": (io.BytesIO(b"print(3)"), "demo.py")},
     )
-    assert calls == [own_key] * 3
+    assert calls == [server_key, own_key, own_key, own_key]
     assert own_key not in c.get("/api/projects/" + result.json["id"]).get_data(
         as_text=True
     )
@@ -833,6 +846,10 @@ def test_byok_request_scope_and_no_leaks(client, firebase, monkeypatch, caplog):
     with app.app_context():
         assert own_key not in "\n".join(db().iterdump())
     assert own_key not in caplog.text
+    # Re-login does NOT reset freeSetupUsed
+    relogged = firebase("free")
+    assert relogged.get("/api/me").json["freeAiSetupAvailable"] is False
+    # Pro/admin still uses server_key
     upload(client, "test.py", b"print(3)")
     assert calls[-1] == server_key
 

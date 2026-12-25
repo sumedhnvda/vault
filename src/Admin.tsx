@@ -69,12 +69,14 @@ async function walk(entry: FileSystemEntry, items: Upload[]) {
 }
 function Importer({
   designer,
+  freeSetup,
   account,
   open,
   onLimit,
   close,
 }: {
   designer: boolean;
+  freeSetup?: boolean;
   account: { uid: string; gemini: string };
   open: (id: string) => void;
   onLimit: () => void;
@@ -137,7 +139,9 @@ function Importer({
     <Modal title="Import project" close={() => !busy && close()}>
       <p>
         {designer
-          ? "With AI enabled, Vault sends code and documentation to Gemini. Review the generated title, cover and demo before publishing."
+          ? freeSetup
+            ? "Your first project setup includes free AI title, cover, and custom demo UI via Gemini. Review everything before publishing."
+            : "With AI enabled, Vault sends code and documentation to Gemini. Review the generated title, cover and demo before publishing."
           : "Start a private draft from your code. You can review and edit everything before publishing."}
       </p>
       {designer && !busy && (
@@ -598,10 +602,12 @@ function Editor({
               </div>
               <p>
                 {p.design
-                  ? "Custom interactive interface tailored to this project’s code."
+                  ? designer
+                    ? "Custom interactive interface tailored to this project’s code."
+                    : "Custom interactive interface tailored to this project’s code. Add your own Gemini API key in Studio to redesign it or regenerate the cover."
                   : designer
                     ? "Generate a custom interface tailored to this project’s inputs and outputs."
-                    : "Using the built-in layout. Add a Gemini API key in Studio for custom designs."}
+                    : "Using the built-in layout. Add your own Gemini API key in Studio for custom designs."}
               </p>
               <div className="detected-inputs">
                 {p.demo.media && (
@@ -1009,6 +1015,7 @@ type StudioData = {
   projects: Project[];
   projectLimit: number | null;
   designer: boolean;
+  freeAiSetupAvailable?: boolean;
 };
 
 function Profile({ data, reload }: { data: StudioData; reload: Reload }) {
@@ -1108,9 +1115,11 @@ function Profile({ data, reload }: { data: StudioData; reload: Reload }) {
 
 function GeminiKey({
   active,
+  freeSetupAvailable,
   save,
 }: {
   active: boolean;
+  freeSetupAvailable?: boolean;
   save: (key: string) => void;
 }) {
   const [error, fail] = useState("");
@@ -1119,12 +1128,18 @@ function GeminiKey({
       <div className="grow">
         <h3 className="row">
           <Sparkles /> Gemini API key{" "}
-          <small>{active ? "Active in this tab" : "Optional"}</small>
+          <small>
+            {active
+              ? "Active in this tab"
+              : freeSetupAvailable
+                ? "1st setup included free"
+                : "Needed for AI edits"}
+          </small>
         </h3>
         <p>
-          Use your own key for AI titles, covers and custom demo interfaces.
-          It’s saved only in this tab’s session and sent through Vault to Gemini
-          for AI requests.
+          {freeSetupAvailable && !active
+            ? "Your first project’s AI title, cover, and custom demo UI are included free. Add your own key anytime to redesign the UI or regenerate covers."
+            : "Use your own key for AI UI redesigns, cover edits, and new imports. It’s saved only in this tab’s session and sent through Vault to Gemini for AI requests."}
         </p>
       </div>
       {active ? (
@@ -1218,7 +1233,11 @@ function Studio({ data, reload }: { data: StudioData; reload: Reload }) {
     <>
       <Profile data={data} reload={reload} />
       {(user.plan === "free" || !data.designer) && (
-        <GeminiKey active={!!gemini} save={saveKey} />
+        <GeminiKey
+          active={!!gemini}
+          freeSetupAvailable={data.freeAiSetupAvailable}
+          save={saveKey}
+        />
       )}
       <div className="row between section">
         <div>
@@ -1291,7 +1310,8 @@ function Studio({ data, reload }: { data: StudioData; reload: Reload }) {
       </button>
       {upload && (
         <Importer
-          designer={designer}
+          designer={designer || !!data.freeAiSetupAvailable}
+          freeSetup={!designer && !!data.freeAiSetupAvailable}
           account={{ uid: user.uid, gemini }}
           open={async (id) => {
             await reload();

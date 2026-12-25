@@ -398,11 +398,15 @@ def current_user():
 
 def account(user):
     pro = user["plan"] == "pro"
+    has_key = bool(designer.key(DATA))
     return {
         "user": user,
         "projectCount": project_count(user["uid"]),
         "projectLimit": None if pro else 1,
-        "hasServerGemini": pro and bool(designer.key(DATA)),
+        "hasServerGemini": pro and has_key,
+        "freeAiSetupAvailable": (not pro)
+        and has_key
+        and not bool(user.get("freeSetupUsed")),
     }
 
 
@@ -633,7 +637,12 @@ def upload():
     known = [m["path"] for m in meta.get("bundledModels", [])]
     spec = demo.form_for(files, known_models=known)
     changed = False
-    if token and request.form.get("design", "yes") != "no":
+    wants_design = request.form.get("design", "yes") != "no"
+    if wants_design and not token and user["plan"] == "free":
+        server_token = designer.key(DATA)
+        if server_token and users.claim_free_setup(uid):
+            token = server_token
+    if token and wants_design:
         try:
             page = designer.generate(token, files, meta, spec)
             suggested = page.pop("suggested", {})

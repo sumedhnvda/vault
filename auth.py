@@ -137,6 +137,8 @@ def profile(uid, old, taken, identity, changes):
             user.update(name=old["name"], handle=old["handle"])
             if old.get("plan") == "pro":
                 user["plan"] = "pro"
+            if old.get("freeSetupUsed"):
+                user["freeSetupUsed"] = True
         elif uid != LOCAL["uid"]:
             user["handle"] = handle_for(user["email"], taken)
             user["name"] = user["name"] or user["handle"]
@@ -277,6 +279,25 @@ class SQLiteUsers(Users):
             self._handles[user["handle"]] = uid
         return user
 
+    def claim_free_setup(self, uid) -> bool:
+        with self.db() as conn:
+            conn.execute("begin immediate")
+            row = conn.execute(
+                "select profile from users where uid=?", (uid,)
+            ).fetchone()
+            if not row:
+                return False
+            user = json.loads(row[0])
+            if user.get("plan") == "pro" or user.get("freeSetupUsed"):
+                return False
+            user["freeSetupUsed"] = True
+            conn.execute(
+                "update users set profile=? where uid=?", (json.dumps(user), uid)
+            )
+        with self._lock:
+            self._users[uid] = dict(user)
+        return True
+
 
 class FirestoreUsers(Users):
     _CACHE_TTL = 60.0
@@ -377,6 +398,28 @@ class FirestoreUsers(Users):
         saved = reserve(self.client.transaction())
         self._cache_user(uid, saved, old_handle=previous["handle"])
         return saved
+
+    def claim_free_setup(self, uid) -> bool:
+        from google.cloud import firestore
+
+        @firestore.transactional
+        def claim(tx):
+            doc = self.users.document(uid)
+            snap = doc.get(transaction=tx)
+            if not snap.exists:
+                return None
+            user = snap.to_dict()
+            if user.get("plan") == "pro" or user.get("freeSetupUsed"):
+                return None
+            user["freeSetupUsed"] = True
+            tx.set(doc, user)
+            return user
+
+        updated = claim(self.client.transaction())
+        if not updated:
+            return False
+        self._cache_user(uid, updated)
+        return True
 
 
 def user_store(db, config):
