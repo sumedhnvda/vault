@@ -13,7 +13,15 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 import demo
 import designer
-from importer import CATEGORIES, LIMIT, ImportProblem, analyze, fetch_notebook, raster
+import models
+from importer import (
+    CATEGORIES,
+    LIMIT,
+    ImportProblem,
+    analyze_bundle,
+    fetch_notebook,
+    raster,
+)
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.getenv("VAULT_DATA", ROOT / ".vault"))
@@ -58,8 +66,17 @@ def close_db(_):
         g.db.close()
 
 
-def store(pid, data, published=False, created=None):
+def store(pid, data, published=False, created=None, assets=None):
     meta, files, images = data
+    if assets:
+        base = (DATA / "assets" / pid).resolve()
+        base.mkdir(parents=True, exist_ok=True)
+        for rel, raw in assets.items():
+            target = (base / models.clean_relpath(rel)).resolve()
+            if base != target and base not in target.parents:
+                raise ImportProblem("Invalid bundled asset path.")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
     with db():
         db().execute(
             "insert into projects values(?,?,?,?,?)",
@@ -101,7 +118,7 @@ def guard():
         if (
             not session.get("admin")
             and request.path != "/api/login"
-            and request.endpoint != "run_demo"
+            and request.endpoint not in ("run_demo", "download_models")
         ):
             abort(401)
 
@@ -192,12 +209,12 @@ def upload():
         data = [fetch_notebook(link)]
     else:
         data = ((file.filename, file.read()) for file in request.files.getlist("files"))
-    parsed = analyze(data)
-    parsed[0]["live"] = True
+    meta, files, images, assets = analyze_bundle(data)
+    meta["live"] = True
     pid = secrets.token_hex(8)
-    store(pid, parsed)
-    meta, files, images = parsed
-    spec = demo.form_for(files)
+    store(pid, (meta, files, images), assets=assets)
+    known = [m["path"] for m in meta.get("bundledModels", [])]
+    spec = demo.form_for(files, known_models=known)
     changed = False
     if designer.key(DATA) and request.form.get("design", "yes") != "no":
         try:
@@ -230,10 +247,20 @@ def upload():
                     pass
             # If no cover exists yet, capture a live plot output first or generate an AI cover.
             if not meta.get("cover"):
-                if demo.available() and not spec.get("media"):
+                if (
+                    demo.available()
+                    and not spec.get("media")
+                    and not spec.get("missingModels")
+                ):
                     try:
                         img_map = {str(i): b for i, b in enumerate(images)}
-                        run_items = demo.run(files, spec, {}, img_map)
+                        run_items = demo.run(
+                            files,
+                            spec,
+                            {},
+                            img_map,
+                            asset_dir=DATA / "assets" / pid,
+                        )
                         preview_out = []
                         for item in run_items[:6]:
                             if item.get("png"):
@@ -301,6 +328,7 @@ def detail(pid):
     if request.method == "DELETE":
         with db():
             db().execute("delete from projects where id=?", (pid,))
+        models.clear_project_storage(DATA, pid)
         return {"ok": True}
     if request.method == "PATCH":
         changes = request.json
@@ -314,6 +342,16 @@ def detail(pid):
         for key in ("tags", "category", "cover"):
             if key in changes:
                 meta[key] = changes[key]
+        if "models" in changes:
+            old_map = {m["path"]: m["url"] for m in meta.get("models", [])}
+            validated = models.validate_models_config(changes["models"])
+            new_map = {m["path"]: m["url"] for m in validated}
+            for old_path, old_url in old_map.items():
+                if new_map.get(old_path) != old_url:
+                    cached = models.cached_file(DATA, pid, old_path)
+                    if cached.is_file():
+                        cached.unlink(missing_ok=True)
+            meta["models"] = validated
         if "live" in changes:
             if type(changes["live"]) is not bool:
                 abort(400)
@@ -330,10 +368,18 @@ def detail(pid):
             meta.pop("design", None)
         elif changes.get("useDesign") is True and "designDraft" in meta:
             meta["design"] = meta["designDraft"]
+        known_models = [m["path"] for m in meta.get("bundledModels", [])] + [
+            m["path"] for m in meta.get("models", [])
+        ]
         if (
             "design" in meta
             and meta["design"]["entry"]
-            != demo.form_for(files, meta.get("entry"), meta.get("sampleImage"))["entry"]
+            != demo.form_for(
+                files,
+                meta.get("entry"),
+                meta.get("sampleImage"),
+                known_models=known_models,
+            )["entry"]
         ):
             meta.pop("design")
         meta.pop("designDraft", None)
@@ -354,10 +400,17 @@ def detail(pid):
                 "update projects set meta=?,published=? where id=?",
                 (json.dumps(meta), pub, pid),
             )
-    spec = demo.form_for(files, meta.get("entry"), meta.get("sampleImage"))
+    known_models = [m["path"] for m in meta.get("bundledModels", [])] + [
+        m["path"] for m in meta.get("models", [])
+    ]
+    spec = demo.form_for(
+        files, meta.get("entry"), meta.get("sampleImage"), known_models=known_models
+    )
+    model_status = models.status_for(DATA, pid, meta.get("models", []))
     meta.pop("designDraft", None)
     if not session.get("admin"):
         meta.pop("designError", None)
+        meta.pop("models", None)
     return dict(
         meta,
         id=pid,
@@ -365,6 +418,7 @@ def detail(pid):
         published=bool(pub),
         files=files,
         demo=spec,
+        modelStatus=model_status,
         available=demo.available(),
     )
 
@@ -407,6 +461,27 @@ def generate_cover(pid):
     return {"cover": idx, "images": meta["images"]}
 
 
+@app.post("/api/projects/<pid>/models/download")
+def download_models(pid):
+    admin = bool(session.get("admin"))
+    row = (
+        db()
+        .execute(
+            "select meta from projects where id=? and (published or ?)", (pid, admin)
+        )
+        .fetchone()
+    )
+    if not row:
+        abort(404)
+    meta = json.loads(row[0])
+    if not admin and not meta.get("live", False):
+        abort(403)
+    configs = meta.get("models", [])
+    if not configs:
+        return {"models": []}
+    return {"models": models.ensure_models(DATA, pid, configs)}
+
+
 @app.post("/api/projects/<pid>/run")
 def run_demo(pid):
     admin = bool(session.get("admin"))
@@ -423,12 +498,23 @@ def run_demo(pid):
     meta, files = map(json.loads, row)
     if not admin and not meta.get("live", False):
         abort(403)
+    linked = meta.get("models", [])
+    if linked and not models.all_cached(DATA, pid, linked):
+        return {
+            "error": "Download the required model weights before running this demo."
+        }, 409
+    models.touch_cached(DATA, pid, linked)
     if request.content_length and request.content_length > 9 * 1024**2:
         raise ImportProblem("Use an image smaller than 8 MB.")
     entry = meta.get("entry")
     if admin and request.form.get("entry"):
         entry = request.form["entry"]
-    spec = demo.form_for(files, entry, meta.get("sampleImage"))
+    known_models = [m["path"] for m in meta.get("bundledModels", [])] + [
+        m["path"] for m in linked
+    ]
+    spec = demo.form_for(
+        files, entry, meta.get("sampleImage"), known_models=known_models
+    )
     try:
         values = json.loads(request.form.get("values", "{}"))
     except (ValueError, RecursionError):
@@ -443,7 +529,17 @@ def run_demo(pid):
         str(i): image
         for i, image in db().execute("select idx,image from images where pid=?", (pid,))
     }
-    return {"items": demo.run(files, spec, values, images, photo)}
+    return {
+        "items": demo.run(
+            files,
+            spec,
+            values,
+            images,
+            photo,
+            asset_dir=DATA / "assets" / pid,
+            model_dir=models.project_model_dir(DATA, pid),
+        )
+    }
 
 
 @app.get("/api/projects/<pid>/form")

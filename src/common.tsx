@@ -57,6 +57,7 @@ export type FormSpec = {
   media?: "image" | "drawing";
   example?: string;
   help?: string;
+  missingModels?: string[];
   fields: {
     name: string;
     label: string;
@@ -67,6 +68,15 @@ export type FormSpec = {
     max?: number;
     step?: number;
   }[];
+};
+export type BundledModel = { path: string; sizeBytes: number };
+export type ExternalModel = { path: string; url: string; host?: string };
+export type ModelStatus = {
+  path: string;
+  host: string;
+  cached: boolean;
+  sizeBytes: number;
+  downloading?: boolean;
 };
 export type ElementSpec = {
   tag: string;
@@ -89,10 +99,18 @@ export type Full = Project & {
   design?: { layout: ElementSpec; model: string; entry: string };
   designError?: string;
   previewOutputs?: { text?: string; image?: string }[];
+  bundledModels?: BundledModel[];
+  models?: ExternalModel[];
+  modelStatus?: ModelStatus[];
   files: Source[];
   demo: FormSpec;
   available: boolean;
 };
+export function formatBytes(bytes: number) {
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+  return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+}
 export type Reload = () => Promise<void>;
 export async function api(path: string, method = "GET", data?: unknown) {
   const form = data instanceof FormData;

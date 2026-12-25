@@ -24,6 +24,24 @@ MB = 1024 * 1024
 LIMIT = 50 * MB
 IMAGES = {".png", ".jpg", ".jpeg", ".webp"}
 TEXT = {".py", ".ipynb", ".md", ".txt", ".toml", ".yml", ".yaml", ".json", ".csv"}
+ASSETS = {
+    ".onnx",
+    ".pt",
+    ".pth",
+    ".safetensors",
+    ".joblib",
+    ".pkl",
+    ".h5",
+    ".keras",
+    ".npy",
+    ".npz",
+    ".bin",
+    ".weights",
+    ".cfg",
+    ".names",
+    ".pb",
+    ".tflite",
+}
 CATEGORIES = ["Computer Vision", "Deep Learning", "Machine Learning", "NLP", "Python"]
 LIBS = {
     "cv2": "OpenCV",
@@ -144,11 +162,16 @@ def unpack(entries, skipped):
             raise ImportProblem("Invalid file path in project.")
         if (
             any(x.startswith(".") or x in SKIP or PRIVATE.search(x) for x in p.parts)
-            or p.suffix.lower() not in TEXT | IMAGES
+            or p.suffix.lower() not in TEXT | IMAGES | ASSETS
         ):
             skipped["hidden, sensitive or unsupported"] += 1
             return
-        if length > (16 if p.suffix.lower() in IMAGES | {".ipynb"} else 2) * MB:
+        max_one = (
+            LIMIT
+            if p.suffix.lower() in ASSETS
+            else (16 if p.suffix.lower() in IMAGES | {".ipynb"} else 2) * MB
+        )
+        if length > max_one:
             skipped["oversized"] += 1
             return
         size += length
@@ -423,8 +446,8 @@ def describe(files, images):
     }
 
 
-def analyze(entries):
-    images, files, skipped = [], [], Counter()
+def analyze_bundle(entries):
+    images, files, assets, skipped = [], [], {}, Counter()
 
     def asset(raw):
         if len(images) >= 100:
@@ -435,6 +458,9 @@ def analyze(entries):
     try:
         for path, raw in unpack(entries, skipped):
             ext = Path(path).suffix.lower()
+            if ext in ASSETS:
+                assets[path] = raw
+                continue
             f = {"path": path}
             if ext in IMAGES:
                 f["image"] = asset(raw)
@@ -475,5 +501,17 @@ def analyze(entries):
         raise ImportProblem(
             "Possible credential detected. Remove sensitive values from source and outputs, then try again."
         )
-    meta.update(count=len(files), images=len(images), skipped=dict(skipped))
+    meta.update(
+        count=len(files),
+        images=len(images),
+        skipped=dict(skipped),
+        bundledModels=[
+            {"path": p, "sizeBytes": len(b)} for p, b in sorted(assets.items())
+        ],
+    )
+    return meta, files, images, assets
+
+
+def analyze(entries):
+    meta, files, images, _ = analyze_bundle(entries)
     return meta, files, images

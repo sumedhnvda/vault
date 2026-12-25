@@ -62,6 +62,18 @@ def run(data):
         file = root / name
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(base64.b64decode(raw))
+    # Symlink read-only bundled assets and cached external models into /tmp/project
+    for mount in (Path("/assets"), Path("/models")):
+        if not mount.is_dir():
+            continue
+        for src in mount.rglob("*"):
+            if not src.is_file() or src.name.startswith(".dl-"):
+                continue
+            rel = src.relative_to(mount)
+            for dest in (root / rel, path.parent / rel):
+                if not dest.exists() and not dest.is_symlink():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.symlink_to(src)
     os.chdir(path.parent)
     sys.path[:0] = [str(path.parent), str(root)]
     sys.argv = [path.name]

@@ -789,6 +789,53 @@ form textarea {
   border-radius: 6px;
   padding: 4px 9px;
 }
+.missing-models {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.missing-pill {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--brand);
+  background: var(--tint);
+  border: 1px solid color-mix(in srgb, var(--brand) 30%, var(--border));
+  border-radius: 6px;
+  padding: 4px 10px;
+}
+.model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.model-row {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 9px 12px;
+  gap: 10px;
+}
+.model-row code {
+  display: block;
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.model-row small {
+  font-size: 12px;
+}
+.model-add {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+@media (max-width: 650px) {
+  .model-add {
+    grid-template-columns: 1fr;
+  }
+}
 .designbox .row {
   flex-wrap: wrap;
 }

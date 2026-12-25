@@ -16,8 +16,18 @@ import {
   ChevronRight,
   ChevronDown,
   MoveHorizontal,
+  Download,
+  CheckCircle2,
 } from "lucide-react";
-import { api, img, type Full, type ElementSpec, type Value } from "./common";
+import {
+  api,
+  formatBytes,
+  img,
+  type Full,
+  type ElementSpec,
+  type ModelStatus,
+  type Value,
+} from "./common";
 import "./showcase.css";
 
 type Output = { text?: string; png?: string; image?: string; caption?: string };
@@ -386,6 +396,29 @@ export default function Showcase({ p }: { p: Full }) {
     [runs, count] = useState(0),
     [stale, setStale] = useState(false),
     [dragging, setDragging] = useState(false);
+  const [modelStatus, setModelStatus] = useState<ModelStatus[]>(
+    p.modelStatus || [],
+  );
+  const [downloading, setDownloading] = useState(false);
+  const [modelError, setModelError] = useState("");
+  useEffect(() => {
+    setModelStatus(p.modelStatus || []);
+  }, [p.id, p.modelStatus]);
+  const uncachedModels = modelStatus.filter((m) => !m.cached);
+  const needsModelDownload = uncachedModels.length > 0;
+  async function acceptDownload() {
+    if (downloading) return;
+    setDownloading(true);
+    setModelError("");
+    try {
+      const res = await api("projects/" + p.id + "/models/download", "POST");
+      setModelStatus(res.models || []);
+    } catch (e) {
+      setModelError((e as Error).message);
+    } finally {
+      setDownloading(false);
+    }
+  }
   const source =
     preview || (spec.example != null ? img(p, spec.example) : undefined);
   const active = !!p.live && p.available;
@@ -498,13 +531,21 @@ export default function Showcase({ p }: { p: Full }) {
     if (n.tag === "run")
       return (
         <div className="runrow row" key={key}>
-          <button className="btn primary" type="submit" disabled={busy}>
+          <button
+            className="btn primary"
+            type="submit"
+            disabled={busy || downloading || needsModelDownload}
+          >
             {busy ? (
               <LoaderCircle className="spin" />
             ) : (
               <Play fill="currentColor" />
             )}
-            {busy ? "Running…" : n.label || "Run demo"}
+            {busy
+              ? "Running…"
+              : needsModelDownload
+                ? "Download model first"
+                : n.label || "Run demo"}
           </button>
           <button
             className="icon"
@@ -707,6 +748,7 @@ export default function Showcase({ p }: { p: Full }) {
       },
     ],
   };
+  const totalModelBytes = modelStatus.reduce((a, m) => a + m.sizeBytes, 0);
   return (
     <form
       className="showcase"
@@ -716,7 +758,55 @@ export default function Showcase({ p }: { p: Full }) {
         run();
       }}
     >
-      <fieldset disabled={busy}>{render(layout)}</fieldset>
+      {needsModelDownload && (
+        <div className="model-banner" role="region" aria-label="Model download">
+          <div className="model-banner-info">
+            <div className="row">
+              <Download />
+              <h3>Model weights required</h3>
+            </div>
+            <p>
+              This demo loads external model weights into the server cache
+              before running inference. Confirm to download once and unlock the
+              demo.
+            </p>
+            <div className="detected-inputs">
+              {uncachedModels.map((m) => (
+                <span key={m.path}>
+                  {m.path}
+                  {m.host ? ` · ${m.host}` : ""}
+                </span>
+              ))}
+            </div>
+            {modelError && (
+              <p className="error" role="alert">
+                {modelError}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={downloading}
+            onClick={acceptDownload}
+          >
+            {downloading ? <LoaderCircle className="spin" /> : <Download />}
+            {downloading ? "Downloading weights…" : "Download & prepare model"}
+          </button>
+        </div>
+      )}
+      {!needsModelDownload && modelStatus.length > 0 && (
+        <div className="model-ready row" role="status">
+          <CheckCircle2 />
+          <span>
+            {modelStatus.length === 1
+              ? `Model ready: ${modelStatus[0].path}`
+              : `${modelStatus.length} models ready`}
+            {totalModelBytes > 0 ? ` · ${formatBytes(totalModelBytes)}` : ""}
+          </span>
+        </div>
+      )}
+      <fieldset disabled={busy || downloading}>{render(layout)}</fieldset>
     </form>
   );
 }

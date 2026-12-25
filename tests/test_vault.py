@@ -379,6 +379,134 @@ def test_run_permissions_and_input_validation(client):
     assert public.post(run, headers=headers).status_code == 403
 
 
+def test_model_url_normalization_and_ssrf():
+    import models
+
+    url, host = models.normalize_model_url(
+        "https://drive.google.com/file/d/abc123_XYZ/view?usp=sharing"
+    )
+    assert host == "drive.google.com"
+    assert "confirm=t" in url and "id=abc123_XYZ" in url
+
+    hf_url, hf_host = models.normalize_model_url(
+        "https://huggingface.co/org/repo/blob/main/weights.onnx"
+    )
+    assert hf_host == "huggingface.co"
+    assert "/resolve/main/weights.onnx" in hf_url
+
+    gh_url, gh_host = models.normalize_model_url(
+        "https://github.com/org/repo/blob/main/model.pt"
+    )
+    assert gh_host == "github.com"
+    assert gh_url == "https://raw.githubusercontent.com/org/repo/main/model.pt"
+
+    for bad in [
+        "http://example.com/model.onnx",
+        "https://user:pass@example.com/model.onnx",
+        "file:///etc/passwd",
+    ]:
+        with pytest.raises(ImportProblem):
+            models.normalize_model_url(bad)
+
+    for private in [
+        "https://127.0.0.1/model.onnx",
+        "https://169.254.169.254/latest/meta-data",
+        "https://localhost/model.onnx",
+    ]:
+        with pytest.raises(ImportProblem):
+            models.assert_public_url(private)
+
+
+def test_bundled_and_external_model_download_flow(client, monkeypatch):
+    import httpx
+
+    import demo
+    import models
+
+    if not demo.available():
+        pytest.skip("Requires local runtime")
+
+    # 1. Bundled small model (.pkl) inside ZIP runs inside sandbox via read-only mount
+    import pickle
+
+    payload = pickle.dumps([10, 20, 30])
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr(
+            "demo.py",
+            'import pickle\ndef demo(scale=2):\n    with open("weights.pkl", "rb") as f:\n        w = pickle.load(f)\n    return int(sum(w) * scale)\n',
+        )
+        z.writestr("weights.pkl", payload)
+    res = upload(client, "bundled.zip", archive.getvalue())
+    assert res.status_code == 201
+    bundled_path = "/api/projects/" + res.json["id"]
+    detail = client.get(bundled_path).json
+    assert detail["bundledModels"][0]["path"] == "weights.pkl"
+    assert "missingModels" not in detail["demo"]
+    assert client.post(bundled_path + "/run", headers=headers).json["items"] == [
+        {"text": "120"}
+    ]
+
+    # 2. External linked model: missing detection -> 409 before download -> on-demand download -> sandbox run
+    code = b'import pickle\ndef demo(mult=3):\n    with open("external.pkl", "rb") as f:\n        w = pickle.load(f)\n    return int(sum(w) * mult)\n'
+    ext = upload(client, "ext_demo.py", code)
+    assert ext.status_code == 201
+    ext_path = "/api/projects/" + ext.json["id"]
+    ext_detail = client.get(ext_path).json
+    assert ext_detail["demo"]["missingModels"] == ["external.pkl"]
+
+    assert (
+        client.patch(
+            ext_path,
+            headers=headers,
+            json={
+                "published": True,
+                "models": [
+                    {
+                        "path": "external.pkl",
+                        "url": "https://huggingface.co/demo/repo/blob/main/external.pkl",
+                    }
+                ],
+            },
+        ).status_code
+        == 200
+    )
+    public = app.test_client()
+    pub_detail = public.get(ext_path).json
+    assert pub_detail["modelStatus"][0]["cached"] is False
+    assert "models" not in pub_detail
+    # Running before downloading returns 409 Conflict
+    assert public.post(ext_path + "/run", headers=headers).status_code == 409
+
+    # Mock public download stream & DNS check
+    monkeypatch.setattr(models, "assert_public_url", lambda url: None)
+    RealClient = httpx.Client
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/octet-stream"},
+            content=payload,
+        )
+
+    monkeypatch.setattr(
+        models.httpx,
+        "Client",
+        lambda **kw: RealClient(transport=httpx.MockTransport(handler)),
+    )
+    dl = public.post(ext_path + "/models/download", headers=headers)
+    assert dl.status_code == 200
+    assert dl.json["models"][0]["cached"] is True
+    assert public.post(ext_path + "/run", headers=headers).json["items"] == [
+        {"text": "180"}
+    ]
+    # Deleting project cleans up cached model files
+    assert client.delete(ext_path, headers=headers).status_code == 200
+    assert not models.cached_file(
+        models.Path(temp.name), ext.json["id"], "external.pkl"
+    ).exists()
+
+
 def test_isolated_notebook(client, monkeypatch):
     import demo
 

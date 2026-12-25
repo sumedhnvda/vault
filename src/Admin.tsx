@@ -7,6 +7,7 @@ import {
   Eye,
   FileUp,
   FolderOpen,
+  HardDriveDownload,
   Link2,
   LoaderCircle,
   LockKeyhole,
@@ -15,15 +16,18 @@ import {
   Plus,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import {
   api,
   categories,
   Cover,
+  formatBytes,
   go,
   img,
   Link,
   Modal,
+  type ExternalModel,
   type Full,
   type Project,
   type Reload,
@@ -75,7 +79,7 @@ function Importer({
     for (const { file, path } of items) {
       if (ignore.test(path)) continue;
       if (
-        !/\.(py|ipynb|zip|md|txt|json|toml|csv|ya?ml|png|webp|jpe?g)$/i.test(
+        !/\.(py|ipynb|zip|md|txt|json|toml|csv|ya?ml|png|webp|jpe?g|onnx|pt|pth|safetensors|joblib|pkl|h5|keras|npy|npz|bin|weights|cfg|names|pb|tflite)$/i.test(
           path,
         )
       )
@@ -165,11 +169,13 @@ function Importer({
           >
             <CloudUpload />
             <h3>Drop files or a folder here</h3>
-            <p>Python, Jupyter notebooks, folders or ZIP · up to 50 MB</p>
+            <p>
+              Python, notebooks, folders, ZIP, or small weights · up to 50 MB
+            </p>
             <small>
               {designer
-                ? "No cover image or UI code needed — AI handles the presentation."
-                : "Include a PNG, JPG or WebP for the cover."}
+                ? "AI builds the title, cover & UI. Larger weights (>50 MB) can be linked from Hugging Face, Google Drive, or GitHub next."
+                : "Larger weights (>50 MB) can be linked from Hugging Face, Google Drive, or GitHub after import."}
             </small>
             <div className="row">
               <button className="btn" onClick={() => file.current?.click()}>
@@ -249,13 +255,41 @@ function Editor({
   const [hint, describe] = useState(""),
     [generating, generate] = useState(false),
     [painting, setPainting] = useState(false);
+  const [linkedModels, setLinkedModels] = useState<ExternalModel[]>(
+    p.models || [],
+  );
+  const [modelPath, setModelPath] = useState(""),
+    [modelUrl, setModelUrl] = useState("");
   const data = {
     ...p,
+    models: linkedModels,
+    modelStatus: linkedModels.map((m) => {
+      const existing = p.modelStatus?.find((s) => s.path === m.path);
+      return (
+        existing || {
+          path: m.path,
+          host: m.host || "",
+          cached: false,
+          sizeBytes: 0,
+        }
+      );
+    }),
     tags: tags
       .split(",")
       .map((t) => t.trim())
       .filter(Boolean),
   };
+  function addModelLink() {
+    const cleanPath = modelPath.trim();
+    const cleanUrl = modelUrl.trim();
+    if (!cleanPath || !cleanUrl) return;
+    setLinkedModels((old) => [
+      ...old.filter((m) => m.path !== cleanPath),
+      { path: cleanPath, url: cleanUrl },
+    ]);
+    setModelPath("");
+    setModelUrl("");
+  }
   async function save(published: boolean) {
     set(true);
     err("");
@@ -271,6 +305,7 @@ function Editor({
         live: !!p.live,
         useDesign: !!p.design,
         entry: p.demo.entry,
+        models: linkedModels,
       });
       await reload();
       if (published) go("/project/" + p.id);
@@ -410,6 +445,110 @@ function Editor({
                   : "The demo runtime is unavailable. Visitors will see saved results."}
               </p>
             </>
+          )}
+          {p.live && (
+            <div className="designbox">
+              <div className="row between designbox-head">
+                <h3>Model weights</h3>
+                <span className="design-badge">
+                  <HardDriveDownload />
+                  On-demand cache
+                </span>
+              </div>
+              <p>
+                Small weights (&lt;50 MB) work directly inside your upload. For
+                larger weights (up to 500 MB), link a public file from Hugging
+                Face, Google Drive, GitHub, or any HTTPS URL — visitors confirm
+                the download once before running.
+              </p>
+              {!!p.bundledModels?.length && (
+                <div className="detected-inputs">
+                  {p.bundledModels.map((m) => (
+                    <span key={m.path}>
+                      {m.path} · {formatBytes(m.sizeBytes)}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {!!p.demo.missingModels?.filter(
+                (m) => !linkedModels.some((l) => l.path === m),
+              ).length && (
+                <div className="missing-models">
+                  <small>
+                    Referenced in code — select a file to link its weights:
+                  </small>
+                  <div className="detected-inputs">
+                    {p.demo.missingModels
+                      .filter((m) => !linkedModels.some((l) => l.path === m))
+                      .map((m) => (
+                        <button
+                          type="button"
+                          key={m}
+                          className="missing-pill"
+                          onClick={() => setModelPath(m)}
+                        >
+                          + {m}
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              )}
+              {!!linkedModels.length && (
+                <div className="model-list">
+                  {linkedModels.map((m) => {
+                    const st = p.modelStatus?.find((s) => s.path === m.path);
+                    return (
+                      <div className="model-row row between" key={m.path}>
+                        <div className="grow">
+                          <code>{m.path}</code>
+                          <small>
+                            {st?.cached
+                              ? `Cached · ${formatBytes(st.sizeBytes)}`
+                              : m.host || "Downloads on demand"}
+                          </small>
+                        </div>
+                        <button
+                          type="button"
+                          className="icon"
+                          aria-label={"Remove " + m.path}
+                          onClick={() =>
+                            setLinkedModels((old) =>
+                              old.filter((x) => x.path !== m.path),
+                            )
+                          }
+                        >
+                          <X />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <div className="model-add">
+                <input
+                  value={modelPath}
+                  onChange={(e) => setModelPath(e.target.value)}
+                  placeholder="Filename in code (e.g. best.pt)"
+                  aria-label="Model filename"
+                />
+                <input
+                  type="url"
+                  value={modelUrl}
+                  onChange={(e) => setModelUrl(e.target.value)}
+                  placeholder="https://huggingface.co/… or Google Drive link"
+                  aria-label="Model URL"
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!modelPath.trim() || !modelUrl.trim()}
+                  onClick={addModelLink}
+                >
+                  <Plus />
+                  Link model
+                </button>
+              </div>
+            </div>
           )}
           {p.live && (
             <div className="designbox">

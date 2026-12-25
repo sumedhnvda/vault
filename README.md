@@ -16,6 +16,7 @@ Vault is a self-hosted personal showcase and library built with Flask, React, SQ
 - **Live sandboxed execution:** Visitors can tweak sliders, pick dropdown modes, drag-and-drop photos, draw on a canvas, and compare before/after vision outputs with an interactive wipe slider.
   - Every run executes inside an isolated Linux Bubblewrap (`bwrap`) + `libseccomp` namespace with no network, no subprocess spawning, read-only root, and strict CPU (18s), memory (2 GB), and wall-clock (24s) limits.
   - Preconfigured CPU runtime supports NumPy, SciPy, scikit-learn, pandas, Matplotlib, Pillow, OpenCV (`opencv-python-headless`), and CPU PyTorch + Torchvision.
+- **Small & large model weights:** Drop small weights (`.onnx`, `.pt`, `.pth`, `.safetensors`, `.joblib`, `.pkl`, `.h5`, `.npy`, `.npz` under 50 MB) right inside your upload, or link larger weights (up to 500 MB) from **Hugging Face, Google Drive, GitHub, or any public HTTPS URL**. Vault detects referenced model filenames in your code, prompts visitors once to confirm downloading external weights into a bounded LRU disk cache with DNS-level SSRF protection, and mounts them read-only inside the sandbox.
 - **Clean code & notebook reader:** Syntax-highlighted Python, rendered Markdown & KaTeX math, saved notebook outputs, and an automatic code guide sit behind **View code**.
 - **Private drafts by default:** Every import starts as a private draft. Review files, test the live demo, and publish when ready.
 
@@ -107,7 +108,9 @@ You don’t need any special boilerplate — Vault inspects standard `.py` scrip
 | `GEMINI_API_KEY` | Optional (`<VAULT_DATA>/gemini-key`) | Enables AI titles, summaries, covers, sample photos, and custom UIs |
 | `VAULT_GEMINI_MODEL` | `gemini-helium` | Gemini model for layout & metadata generation |
 | `VAULT_IMAGE_MODEL` | `gemini-3.1-flash-image` | Gemini model for cover & sample photo generation |
-| `VAULT_DATA` | `./.vault` | Directory for SQLite DB, keys, and session secret |
+| `VAULT_DATA` | `./.vault` | Directory for SQLite DB, keys, session secret, assets, and model cache |
+| `VAULT_MAX_MODEL_MB` | `500` | Maximum size in MB per linked external model file |
+| `VAULT_MODEL_CACHE_MB` | `2048` | Total LRU cache budget in MB for downloaded external models |
 | `VAULT_HTTPS` | `0` | Set to `1` behind HTTPS reverse proxies (`ProxyFix` + `Secure` cookies) |
 | `VAULT_RUN` | `1` | Set to `0` to disable live sandbox execution |
 | `PORT` | `5080` | Server port |

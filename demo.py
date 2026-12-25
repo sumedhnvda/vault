@@ -12,7 +12,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from importer import ImportProblem
+from importer import ASSETS, ImportProblem
 
 ROOT = Path(__file__).resolve().parent
 SLOTS = threading.BoundedSemaphore(2)
@@ -39,7 +39,48 @@ def sources(f):
     )
 
 
-def form_for(files, entry=None, fallback_example=None):
+def detect_missing_models(files, known_paths=()):
+    """Find model filenames referenced in code that are not yet bundled or linked."""
+    present = {f["path"] for f in files} | {Path(f["path"]).name for f in files}
+    for p in known_paths:
+        present.add(p)
+        present.add(Path(p).name)
+    found = []
+    for f in files:
+        if not f["path"].lower().endswith((".py", ".ipynb")):
+            continue
+        for src in sources(f):
+            try:
+                tree = ast.parse(re.sub(r"(?m)^[ \t]*[%!].*$", "", src))
+            except (SyntaxError, ValueError, RecursionError):
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Constant) or not isinstance(
+                    node.value, str
+                ):
+                    continue
+                val = node.value.strip()
+                if (
+                    not val
+                    or len(val) > 160
+                    or val.startswith(("http://", "https://", "/"))
+                    or ".." in val
+                    or any(c in val for c in ("\n", "\r", "\t", " "))
+                ):
+                    continue
+                if Path(val).suffix.lower() in ASSETS:
+                    cleaned = val.lstrip("./")
+                    if (
+                        cleaned
+                        and cleaned not in present
+                        and Path(cleaned).name not in present
+                        and cleaned not in found
+                    ):
+                        found.append(cleaned)
+    return found[:8]
+
+
+def form_for(files, entry=None, fallback_example=None, known_models=()):
     choices = [f for f in files if f["path"].lower().endswith((".py", ".ipynb"))]
     default = next(
         (f for f in choices if Path(f["path"]).name == "demo.py"), choices[0]
@@ -192,6 +233,9 @@ def form_for(files, entry=None, fallback_example=None):
             break
         if "example" not in spec and fallback_example is not None:
             spec["example"] = str(fallback_example)
+    missing = detect_missing_models(files, known_models)
+    if missing:
+        spec["missingModels"] = missing
     return spec
 
 
@@ -204,7 +248,7 @@ def available():
     )
 
 
-def command():
+def command(asset_dir=None, model_dir=None):
     args = [
         "bwrap",
         "--unshare-all",
@@ -240,7 +284,7 @@ def command():
         "/etc/ld.so.cache",
         "/etc/ld.so.cache",
         "--ro-bind-try",
-        str(ROOT / ".models"),
+        str(model_dir or (ROOT / ".models")),
         "/models",
         "--proc",
         "/proc",
@@ -257,6 +301,9 @@ def command():
         "--chdir",
         "/tmp",
     ]
+    if asset_dir and Path(asset_dir).is_dir():
+        idx = args.index("--proc")
+        args[idx:idx] = ["--ro-bind", str(asset_dir), "/assets"]
     for key, value in dict(
         HOME="/tmp",
         MPLBACKEND="Agg",
@@ -265,12 +312,13 @@ def command():
         OPENBLAS_NUM_THREADS="1",
         NUMEXPR_NUM_THREADS="1",
         LANG="C.UTF-8",
+        VAULT_MODEL_DIR="/models",
     ).items():
         args.extend(["--setenv", key, value])
     return [*args, "/python/bin/python3", "-ISB", "/worker.py"]
 
 
-def run(files, spec, values, images, photo=None):
+def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None):
     if not available():
         raise ImportProblem("Live runs are disabled on this server.")
     if not isinstance(values, dict):
@@ -309,7 +357,7 @@ def run(files, spec, values, images, photo=None):
         with tempfile.TemporaryFile() as out:
             try:
                 result = subprocess.run(
-                    command(),
+                    command(asset_dir=asset_dir, model_dir=model_dir),
                     input=json.dumps(payload).encode(),
                     stdout=out,
                     stderr=subprocess.DEVNULL,

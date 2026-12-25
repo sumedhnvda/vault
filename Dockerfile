@@ -21,7 +21,7 @@ COPY requirements.txt runtime-requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt \
     && pip install --no-cache-dir --target /app/.runtime -r runtime-requirements.txt
 
-COPY app.py demo.py designer.py importer.py worker.py ./
+COPY app.py demo.py designer.py importer.py models.py worker.py ./
 COPY --from=frontend /app/dist ./dist
 
 ENV VAULT_DATA=/data \
