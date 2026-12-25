@@ -1,15 +1,12 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "npm run build",
-  "outputDirectory": "dist",
-  "rewrites": [
+  "buildCommand": "",
+  "outputDirectory": "public",
+  "redirects": [
     {
-      "source": "/api/:path*",
-      "destination": "https://vault-699927035255.asia-south1.run.app/api/:path*"
-    },
-    {
-      "source": "/(.*)",
-      "destination": "/index.html"
+      "source": "/:path*",
+      "destination": "https://vault-699927035255.asia-south1.run.app/:path*",
+      "permanent": false
     }
   ]
 }
