@@ -14,36 +14,76 @@ import threading
 from collections import OrderedDict
 from pathlib import Path
 
+import models
 from importer import ASSETS, ImportProblem
 
 ROOT = Path(__file__).resolve().parent
 SLOTS = threading.BoundedSemaphore(2)
+# Root container workers share the nobody uid. Keep their temporary files separate in time.
+_CONTAINER_SLOT = threading.BoundedSemaphore(1)
 _CACHE_LOCK = threading.Lock()
 _RUN_CACHE: OrderedDict[str, list[dict]] = OrderedDict()
 _RUN_CACHE_MAX = 256
 _FORM_CACHE: OrderedDict[str, dict] = OrderedDict()
 _FORM_CACHE_MAX = 256
+_DET_CACHE: OrderedDict[str, bool] = OrderedDict()
+_DET_CACHE_MAX = 512
+_FP_CACHE: OrderedDict[tuple[str, int], str] = OrderedDict()
+_FP_CACHE_MAX = 256
 
 
 def clear_caches():
     with _CACHE_LOCK:
         _RUN_CACHE.clear()
         _FORM_CACHE.clear()
+        _DET_CACHE.clear()
+        _FP_CACHE.clear()
 
 
 def _dir_fingerprint(folder):
-    if not folder or not Path(folder).is_dir():
+    if not folder:
         return ""
-    parts = []
-    for p in sorted(Path(folder).rglob("*")):
-        if p.is_file() and not p.name.startswith(".dl-"):
-            st = p.stat()
-            parts.append(f"{p.relative_to(folder)}:{st.st_size}:{st.st_mtime_ns}")
-    return "|".join(parts)
+    key = (str(folder), models.storage_generation())
+    with _CACHE_LOCK:
+        cached = _FP_CACHE.get(key)
+        if cached is not None:
+            _FP_CACHE.move_to_end(key)
+            return cached
+    if not Path(folder).is_dir():
+        fp = ""
+    else:
+        parts = []
+        for p in sorted(Path(folder).rglob("*")):
+            if p.is_file() and not p.name.startswith(".dl-"):
+                st = p.stat()
+                parts.append(f"{p.relative_to(folder)}:{st.st_size}:{st.st_mtime_ns}")
+        fp = "|".join(parts)
+    with _CACHE_LOCK:
+        _FP_CACHE[key] = fp
+        _FP_CACHE.move_to_end(key)
+        while len(_FP_CACHE) > _FP_CACHE_MAX:
+            _FP_CACHE.popitem(last=False)
+    return fp
 
 
 def is_deterministic(blocks):
     """Conservatively classify whether code blocks are safe to cache by input hash."""
+    key = hashlib.sha256("\x00".join(blocks).encode("utf-8", "replace")).hexdigest()
+    with _CACHE_LOCK:
+        hit = _DET_CACHE.get(key)
+        if hit is not None:
+            _DET_CACHE.move_to_end(key)
+            return hit
+    result = _classify_deterministic(blocks)
+    with _CACHE_LOCK:
+        _DET_CACHE[key] = result
+        _DET_CACHE.move_to_end(key)
+        while len(_DET_CACHE) > _DET_CACHE_MAX:
+            _DET_CACHE.popitem(last=False)
+    return result
+
+
+def _classify_deterministic(blocks):
     for src in blocks:
         try:
             tree = ast.parse(re.sub(r"(?m)^[ \t]*[%!].*$", "", src))
@@ -351,14 +391,25 @@ def sandbox_mode():
     return "bwrap" if shutil.which("bwrap") else "container"
 
 
+_AVAIL_CACHE: dict[tuple[str, str], bool] = {}
+
+
 def available():
-    if sys.platform != "linux" or os.getenv("VAULT_RUN", "1") != "1":
+    if sys.platform != "linux":
         return False
-    if not (ROOT / ".runtime" / "numpy").is_dir():
+    run_flag = os.getenv("VAULT_RUN", "1")
+    if run_flag != "1":
         return False
-    if sandbox_mode() == "bwrap":
-        return bool(shutil.which("bwrap"))
-    return True
+    mode = sandbox_mode()
+    key = (run_flag, mode)
+    hit = _AVAIL_CACHE.get(key)
+    if hit is not None:
+        return hit
+    ok = (ROOT / ".runtime" / "numpy").is_dir() and (
+        bool(shutil.which("bwrap")) if mode == "bwrap" else True
+    )
+    _AVAIL_CACHE[key] = ok
+    return ok
 
 
 def command(asset_dir=None, model_dir=None):
@@ -452,6 +503,30 @@ def container_env(asset_dir=None, model_dir=None, work_dir="/tmp"):
     return env
 
 
+def stage_files(source, destination):
+    """Give the worker read-only copies without opening up the database directory."""
+    if not source or not Path(source).is_dir():
+        return None
+    source = Path(source)
+    copied = False
+    for path in source.rglob("*"):
+        if path.is_symlink() or not path.is_file() or path.name.startswith(".dl-"):
+            continue
+        target = destination / path.relative_to(source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+        target.chmod(0o444)
+        copied = True
+    if not copied:
+        return None
+    # Ensure nobody can always traverse staged directories regardless of process umask.
+    for root, dirs, _ in os.walk(destination):
+        os.chmod(root, 0o555)
+        for d in dirs:
+            os.chmod(os.path.join(root, d), 0o555)
+    return destination
+
+
 def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None):
     if not available():
         raise ImportProblem("Live runs are disabled on this server.")
@@ -488,6 +563,7 @@ def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None)
             json.dumps(
                 {
                     "entry": spec["entry"],
+                    "project_dir": str(asset_dir),
                     "params": params,
                     "project": {f["path"]: f["text"] for f in files if "text" in f},
                     "blocks": blocks,
@@ -510,8 +586,10 @@ def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None)
                 _RUN_CACHE.move_to_end(run_key)
                 return [dict(item) for item in hit]
 
-    if not SLOTS.acquire(blocking=False):
-        raise ImportProblem("Two demos are running. Try again in a moment.")
+    container_root = sandbox_mode() == "container" and os.geteuid() == 0
+    slots = _CONTAINER_SLOT if container_root else SLOTS
+    if not slots.acquire(blocking=False):
+        raise ImportProblem("The demo runner is busy. Try again in a moment.")
     try:
 
         def encode(raw):
@@ -537,12 +615,19 @@ def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None)
             tempfile.TemporaryDirectory(prefix="vault-run-") as work_dir,
         ):
             try:
+                privileges = {}
                 if sandbox_mode() == "bwrap":
                     cmd = command(asset_dir=asset_dir, model_dir=model_dir)
                     proc_env = {"PATH": "/usr/bin:/bin"}
                     cwd = None
                 else:
                     cmd = [sys.executable, "-ISB", str(ROOT / "worker.py")]
+                    if container_root:
+                        privileges = dict(user="nobody", group=65534, extra_groups=[])
+                        work = Path(work_dir)
+                        asset_dir = stage_files(asset_dir, work / "assets")
+                        model_dir = stage_files(model_dir, work / "models")
+                        work.chmod(0o777)
                     proc_env = container_env(asset_dir, model_dir, work_dir)
                     cwd = work_dir
                 result = subprocess.run(
@@ -553,6 +638,7 @@ def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None)
                     env=proc_env,
                     cwd=cwd,
                     timeout=24,
+                    **privileges,
                 )
             except subprocess.TimeoutExpired:
                 raise ImportProblem(
@@ -595,4 +681,4 @@ def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None)
                     "This run did not produce a readable result."
                 ) from None
     finally:
-        SLOTS.release()
+        slots.release()

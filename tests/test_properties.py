@@ -213,7 +213,7 @@ def test_prop_urls_reject_non_https(scheme, host):
 )
 def test_prop_credential_leak_always_blocked(kind, suffix):
     if kind == "aiza":
-        snippet = f'token = "AIza{suffix}"\n'
+        snippet = f'token = "{kind.upper()}{suffix}"\n'
     elif kind == "sk":
         snippet = f'token = "sk-{suffix}"\n'
     elif kind == "pem":
@@ -274,3 +274,261 @@ def test_prop_seeded_random_and_pure_code_cacheable():
         is True
     )
     assert demo.is_deterministic(["def demo(x=2):\n    return x * 3"]) is True
+
+
+@settings(max_examples=100)
+@given(st.text(max_size=90))
+def test_generated_handles_remain_valid_after_collisions(prefix):
+    import auth
+
+    used = set()
+    for _ in range(4):
+        handle = auth.handle_for(prefix + "@example.org", used.__contains__)
+        assert auth.HANDLE.fullmatch(handle)
+        assert handle not in used | auth.RESERVED
+        used.add(handle)
+
+
+# 11. Bug regression: re-login preserves custom name, handle, and existing Pro upgrades
+@settings(max_examples=80)
+@given(
+    old_plan=st.sampled_from(["free", "pro"]),
+    id_plan=st.sampled_from(["free", "pro"]),
+    old_name=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs")),
+        min_size=1,
+        max_size=40,
+    ).filter(lambda s: bool(s.strip())),
+    new_name=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs")),
+        min_size=0,
+        max_size=40,
+    ),
+)
+def test_prop_profile_relogin_preserves_custom_fields_and_pro(
+    old_plan, id_plan, old_name, new_name
+):
+    import auth
+
+    old = {
+        "uid": "u-1",
+        "email": "u@example.org",
+        "name": old_name.strip(),
+        "handle": "custom-handle",
+        "photo": "",
+        "plan": old_plan,
+    }
+    identity = {
+        "uid": "u-1",
+        "email": "u@example.org",
+        "name": new_name.strip(),
+        "photo": "https://example.org/p.png",
+        "plan": id_plan,
+    }
+    merged = auth.profile("u-1", old, lambda _: False, identity=identity, changes=None)
+    assert merged["handle"] == "custom-handle"
+    assert merged["name"] == old["name"]
+    assert merged["plan"] == (
+        "pro" if (old_plan == "pro" or id_plan == "pro") else "free"
+    )
+
+
+# 12. Bug regression: Firebase token claims sanitization handles arbitrary/malicious name & photo
+@settings(max_examples=80)
+@given(
+    raw_name=st.one_of(st.none(), st.integers(), st.text(max_size=140)),
+    raw_photo=st.one_of(
+        st.none(),
+        st.integers(),
+        st.text(max_size=100),
+        st.just("javascript:alert(1)"),
+        st.just("http://insecure.example/a.png"),
+        st.just("https://lh3.googleusercontent.com/avatar.png"),
+    ),
+    verified=st.booleans(),
+    provider=st.sampled_from(["google.com", "password", "anonymous", "github.com"]),
+)
+def test_prop_firebase_verify_sanitization_and_owner_gate(
+    raw_name, raw_photo, verified, provider
+):
+    import auth
+
+    orig = auth.id_token.verify_firebase_token
+    try:
+        auth.id_token.verify_firebase_token = lambda tok, req, audience: {
+            "sub": "user-123",
+            "email": "sumedhnavuda007@gmail.com",
+            "email_verified": verified,
+            "firebase": {"sign_in_provider": provider},
+            "name": raw_name,
+            "picture": raw_photo,
+        }
+        if provider not in ("google.com", "password"):
+            with pytest.raises(auth.Unauthorized):
+                auth.verify("tok", {"projectId": "p"})
+        else:
+            out = auth.verify("tok", {"projectId": "p"})
+            assert out["plan"] == ("pro" if verified else "free")
+            assert len(out["name"]) <= 80 and out["name"].isprintable()
+            assert out["photo"] == "" or out["photo"].startswith("https://")
+    finally:
+        auth.id_token.verify_firebase_token = orig
+
+
+# 13. Bug regression: profile PATCH strictly rejects reserved/invalid handles and non-printable names
+@settings(max_examples=100)
+@given(
+    handle=st.one_of(
+        st.sampled_from(sorted(auth_reserved))
+        if (auth_reserved := __import__("auth").RESERVED)
+        else st.text(),
+        st.text(max_size=40),
+    ),
+    name=st.text(max_size=100),
+)
+def test_prop_profile_patch_validation(handle, name):
+    import auth
+
+    old = {
+        "uid": "u-1",
+        "email": "u@example.org",
+        "name": "Initial",
+        "handle": "initial-handle",
+        "photo": "",
+        "plan": "free",
+    }
+    valid_handle = handle == old["handle"] or (
+        bool(auth.HANDLE.fullmatch(handle)) and handle not in auth.RESERVED
+    )
+    valid_name = 1 <= len(name.strip()) <= 80 and name.isprintable()
+    if valid_handle and valid_name:
+        out = auth.profile(
+            "u-1",
+            old,
+            lambda _: False,
+            identity=None,
+            changes={"handle": handle, "name": name},
+        )
+        assert out["handle"] == handle
+        assert out["name"] == name.strip()
+    else:
+        with pytest.raises(auth.BadRequest):
+            auth.profile(
+                "u-1",
+                old,
+                lambda _: False,
+                identity=None,
+                changes={"handle": handle, "name": name},
+            )
+
+
+# 14. Bug regression: container staging makes all dirs traversable (0555) & files read-only (0444) even under 077 umask
+@settings(max_examples=30)
+@given(
+    subdir=st.text(
+        alphabet="abcdefghijklmnopqrstuvwxyz0123456789", min_size=1, max_size=10
+    ),
+    fname=st.text(
+        alphabet="abcdefghijklmnopqrstuvwxyz0123456789", min_size=1, max_size=10
+    ),
+    payload=st.binary(min_size=1, max_size=256),
+)
+def test_prop_stage_files_permissions_and_isolation(subdir, fname, payload):
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "src"
+        dst = Path(td) / "dst"
+        (src / subdir).mkdir(parents=True)
+        (src / subdir / (fname + ".bin")).write_bytes(payload)
+        (src / ".dl-partial").write_bytes(b"skip-me")
+        staged = demo.stage_files(src, dst)
+        assert staged == dst
+        target = dst / subdir / (fname + ".bin")
+        assert target.read_bytes() == payload
+        assert (target.stat().st_mode & 0o777) == 0o444
+        assert (dst.stat().st_mode & 0o777) == 0o555
+        assert ((dst / subdir).stat().st_mode & 0o777) == 0o555
+        assert not (dst / ".dl-partial").exists()
+        # Restore write bit on dst dirs so TemporaryDirectory cleanup succeeds
+        for root, dirs, _ in __import__("os").walk(dst):
+            __import__("os").chmod(root, 0o755)
+            for d in dirs:
+                __import__("os").chmod(Path(root) / d, 0o755)
+
+
+# 15. Bug regression: rate limiter strictly caps requests at limit and bounds bucket count
+@settings(max_examples=40)
+@given(
+    limit=st.integers(min_value=1, max_value=10),
+    attempts=st.integers(min_value=1, max_value=20),
+)
+def test_prop_rate_limiter_exact_quota(limit, attempts):
+    import app as server
+
+    orig = server.app.testing
+    try:
+        server.app.testing = False
+        with server._RATE_LOCK:
+            server._RATE_BUCKETS.clear()
+        accepted = 0
+        rejected = 0
+        for _ in range(attempts):
+            try:
+                server._rate_limit("prop", "k1", limit, 60)
+                accepted += 1
+            except Exception as exc:
+                assert getattr(exc, "code", None) == 429
+                rejected += 1
+        assert accepted == min(limit, attempts)
+        assert rejected == max(0, attempts - limit)
+    finally:
+        with server._RATE_LOCK:
+            server._RATE_BUCKETS.clear()
+        server.app.testing = orig
+
+
+# 16. Bug regression: web_config strips all private/service-account fields from any JSON payload
+@settings(max_examples=60)
+@given(
+    extra_keys=st.dictionaries(
+        st.text(alphabet="abcdefghijklmnopqrstuvwxyz_", min_size=1, max_size=18).filter(
+            lambda k: (
+                k
+                not in {
+                    "apiKey",
+                    "authDomain",
+                    "projectId",
+                    "appId",
+                    "storageBucket",
+                    "messagingSenderId",
+                    "databaseURL",
+                    "measurementId",
+                }
+            )
+        ),
+        st.text(max_size=30),
+        max_size=8,
+    )
+)
+def test_prop_web_config_never_leaks_private_fields(extra_keys):
+    import json
+
+    import auth
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td)
+        raw = {
+            "apiKey": "AIzaFixtureKey1234567890",
+            "authDomain": "demo.firebaseapp.com",
+            "projectId": "demo",
+            **extra_keys,
+        }
+        (p / "firebase-web.json").write_text(json.dumps(raw))
+        orig = __import__("os").environ.pop("FIREBASE_WEB_CONFIG", None)
+        try:
+            out = auth.web_config(p)
+            assert set(out.keys()) == {"apiKey", "authDomain", "projectId"}
+            for k in extra_keys:
+                assert k not in out
+        finally:
+            if orig is not None:
+                __import__("os").environ["FIREBASE_WEB_CONFIG"] = orig

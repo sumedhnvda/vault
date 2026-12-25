@@ -8,8 +8,15 @@ import pytest
 from PIL import Image
 
 temp = tempfile.TemporaryDirectory()
-os.environ.update(VAULT_DATA=temp.name, VAULT_SAMPLES="0", VAULT_ADMIN_KEY="test-only")
-from app import _invalidate_cache, app, db
+os.environ.update(
+    VAULT_DATA=temp.name,
+    VAULT_SAMPLES="0",
+    VAULT_ADMIN_KEY="test-only",
+    VAULT_USE_FIRESTORE="0",
+    FIREBASE_WEB_CONFIG="",
+    GEMINI_API_KEY="",
+)
+from app import app, db
 from importer import ImportProblem, analyze, fetch_notebook, remote_url
 
 headers = {"X-Vault": "1"}
@@ -17,10 +24,14 @@ headers = {"X-Vault": "1"}
 
 @pytest.fixture
 def client():
+    import app as server
+
     app.testing = True
     with app.app_context(), db():
         db().execute("delete from projects")
-    _invalidate_cache()
+        db().execute("delete from handles where uid != 'local-admin'")
+        db().execute("delete from users where uid != 'local-admin'")
+    server.clear_all_caches()
     c = app.test_client()
     assert (
         c.post("/api/login", headers=headers, json={"key": "test-only"}).status_code
@@ -545,3 +556,439 @@ def test_isolated_notebook(client, monkeypatch):
     assert client.post(
         path + "/run", headers=headers, data={"values": '{"amount":8}'}
     ).json["items"] == [{"text": "11"}]
+
+
+@pytest.fixture
+def firebase(client, monkeypatch):
+    import app as server
+    import auth
+
+    monkeypatch.setattr(
+        server,
+        "FIREBASE",
+        {"projectId": "test-project", "authDomain": "test.example.org"},
+    )
+    monkeypatch.setenv("VAULT_OWNER_EMAILS", "owner@example.org")
+    tokens = {}
+
+    def verify(token, transport, audience):
+        assert audience == "test-project"
+        assert isinstance(transport, auth.Request)
+        if token not in tokens:
+            raise ValueError
+        return tokens[token]
+
+    monkeypatch.setattr(auth.id_token, "verify_firebase_token", verify)
+
+    def sign_in(uid, email=None, provider="google.com", verified=True):
+        tokens[uid] = {
+            "sub": uid,
+            "email": email or f"{uid}@example.org",
+            "email_verified": verified,
+            "firebase": {"sign_in_provider": provider},
+            "name": "Creator",
+        }
+        c = app.test_client()
+        result = c.post("/api/auth/firebase", headers=headers, json={"idToken": uid})
+        assert result.status_code == 200
+        return c
+
+    return sign_in
+
+
+def test_identity_config_and_owner(client, firebase, monkeypatch, tmp_path):
+    import auth
+
+    public = app.test_client()
+    assert public.get("/api/me").status_code == 401
+    assert public.get("/api/projects?mine=1").status_code == 401
+    assert (
+        public.post(
+            "/api/auth/firebase", headers=headers, json={"idToken": "invalid"}
+        ).status_code
+        == 401
+    )
+    assert (
+        public.post("/api/auth/firebase", json={"idToken": "invalid"}).status_code
+        == 403
+    )
+    config = public.get("/api/config").json
+    assert config["googleAuth"] and config["emailAuth"] and config["adminKeyLogin"]
+    assert config["freeProjectLimit"] == 1 and not config.get("githubAuth")
+    local = client.get("/api/me").json
+    assert local["projectLimit"] is None and local["user"]["uid"] == "local-admin"
+    assert local["user"]["handle"] == "admin-vault"
+    unverified = firebase("unverified", "owner@example.org", "password", False)
+    assert unverified.get("/api/me").json["user"]["plan"] == "free"
+    owner = firebase("creator", "OWNER@example.org")
+    with owner.session_transaction() as s:
+        assert s["admin"] and s["is_owner"] and s["plan"] == "pro"
+    for _ in range(2):
+        assert upload(owner, "test.py", b"print(2)").status_code == 201
+    assert owner.get("/api/me").json["projectCount"] == 2
+    assert client.get("/api/projects?mine=1").json["projects"] == []
+    assert client.get("/api/projects").json["projects"] == []
+    monkeypatch.delenv("FIREBASE_WEB_CONFIG")
+    public_config = {
+        "apiKey": os.urandom(20).hex(),
+        "projectId": "fixture",
+        "authDomain": "fixture.example.com",
+    }
+    (tmp_path / "firebase-web.json").write_text(
+        json.dumps(dict(public_config, private_key="private"))
+    )
+    assert auth.web_config(tmp_path) == public_config
+    monkeypatch.setenv(
+        "FIREBASE_WEB_CONFIG", json.dumps(dict(public_config, projectId="env"))
+    )
+    assert auth.web_config(tmp_path)["projectId"] == "env"
+
+
+def test_unique_handles_and_subdomain(firebase, monkeypatch):
+    a = firebase("creator1", "My.Name+vault@example.org", "password")
+    b = firebase("creator2", "my_name@example.org")
+    assert a.get("/api/me").json["user"]["handle"] == "my-name"
+    assert b.get("/api/me").json["user"]["handle"] == "my-name2"
+    for handle in [
+        "admin",
+        "admin-vault",
+        "api",
+        "me",
+        "studio",
+        "a_b",
+        "Abc",
+        "-abc",
+        "a" * 31,
+        42,
+    ]:
+        assert (
+            a.patch("/api/me", headers=headers, json={"handle": handle}).status_code
+            == 400
+        )
+    assert a.patch("/api/me", headers=headers, json={"plan": "pro"}).status_code == 400
+    assert (
+        a.patch("/api/me", headers=headers, json={"handle": "my-name2"}).status_code
+        == 409
+    )
+    assert (
+        a.patch(
+            "/api/me", headers=headers, json={"handle": "my-vault", "name": "New Name"}
+        ).status_code
+        == 200
+    )
+    assert b.get("/api/vaults/my-name").status_code == 404
+    assert (
+        b.patch("/api/me", headers=headers, json={"handle": "my-name"}).status_code
+        == 200
+    )
+    assert firebase("creator1").get("/api/me").json["user"]["handle"] == "my-vault"
+    assert b.get("/api/vaults/my-vault").json["owner"] == {
+        "name": "New Name",
+        "handle": "my-vault",
+        "photo": "",
+    }
+    monkeypatch.setenv("VAULT_SUBDOMAIN_BASE", "vault.test")
+    assert a.get("/", base_url="https://my-vault.vault.test").location == "/@my-vault"
+    assert a.get("/", headers={"X-Vault-Handle": "my-name"}).location == "/@my-name"
+    assert a.get("/", headers={"X-Vault-Handle": "//other.example"}).status_code != 302
+
+
+def test_tenant_boundaries_and_limit(client, firebase):
+    owner = firebase("first-user")
+    other = firebase("second-user")
+    stale = other.post(
+        "/api/import", headers={**headers, "X-Vault-Account": "first-user"}
+    )
+    assert stale.status_code == 409
+    visitor = app.test_client()
+    photo = io.BytesIO()
+    Image.new("RGB", (32, 32)).save(photo, "PNG")
+    photo.seek(0)
+    result = owner.post(
+        "/api/import",
+        headers=headers,
+        data={"files": [(io.BytesIO(b"print(1)"), "main.py"), (photo, "cover.png")]},
+    )
+    pid = result.json["id"]
+    path = "/api/projects/" + pid
+    assert owner.get(path).json["canEdit"]
+    assert owner.get(path + "/images/0").status_code == 200
+    assert client.get(path).json["canEdit"]
+    assert owner.get("/api/projects?mine=1").json["projects"][0]["id"] == pid
+    assert other.get("/api/projects?mine=1").json["projects"] == []
+    assert owner.get("/api/vaults/first-user").json["projects"] == []
+    for endpoint in ("", "/images/0"):
+        assert other.get(path + endpoint).status_code == 404
+    for endpoint in ("/run", "/models/download"):
+        assert other.post(path + endpoint, headers=headers).status_code == 404
+    for published in (False, True):
+        assert (
+            owner.patch(
+                path, headers=headers, json={"published": published}
+            ).status_code
+            == 200
+        )
+        assert (
+            other.patch(path, headers=headers, json={"title": "changed"}).status_code
+            == 403
+        )
+        assert other.delete(path, headers=headers).status_code == 403
+        assert other.get(path + "/form").status_code == 403
+        for endpoint in ("/design", "/cover"):
+            assert (
+                other.post(path + endpoint, headers=headers, json={}).status_code == 403
+            )
+        blocked = upload(owner, "another.py", b"print(1)")
+        assert blocked.status_code == 402
+        assert blocked.json == {
+            "error": "Free plan includes 1 project. Upgrade to Pro for unlimited projects.",
+            "code": "PLAN_LIMIT",
+        }
+    assert upload(other, "different.py", b"print(3)").status_code == 201
+    assert other.get(path).json["canEdit"] is False
+    assert visitor.get(path + "/images/0").status_code == 200
+    for route in ("/api/projects", "/api/vaults/first-user"):
+        listing = visitor.get(route).json
+        assert len(listing["projects"]) == 1
+        card = listing["projects"][0]
+        assert card["ownerHandle"] == "first-user" and card["ownerName"] == "Creator"
+        assert not {"uid", "owner_uid", "email", "models"} & card.keys()
+        assert "@example.org" not in str(listing)
+    owner.patch(path, headers=headers, json={"published": False})
+    assert visitor.get(path + "/images/0").status_code == 404
+    assert owner.delete(path, headers=headers).status_code == 200
+    assert upload(owner, "another.py", b"print(1)").status_code == 201
+
+
+def test_concurrent_free_import(firebase, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    import app as server
+
+    gate = Barrier(2)
+    original = server.analyze_bundle
+
+    def together(data):
+        gate.wait(timeout=5)
+        return original(data)
+
+    monkeypatch.setattr(server, "analyze_bundle", together)
+    first, second = firebase("racer"), firebase("racer")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = list(
+            pool.map(
+                lambda c: upload(c, "demo.py", b"print(2)").status_code, [first, second]
+            )
+        )
+    assert sorted(statuses) == [201, 402]
+
+
+def test_byok_request_scope_and_no_leaks(client, firebase, monkeypatch, caplog):
+    import httpx
+
+    import designer
+
+    server_key = os.urandom(20).hex()
+    own_key = os.urandom(20).hex()
+    monkeypatch.setenv("GEMINI_API_KEY", server_key)
+    calls = []
+
+    def deny(url, **kwargs):
+        calls.append(kwargs["headers"]["x-goog-api-key"])
+        assert own_key not in json.dumps(kwargs["json"])
+        return httpx.Response(403, request=httpx.Request("POST", url), text=own_key)
+
+    monkeypatch.setattr(designer.httpx, "post", deny)
+    c = firebase("free")
+    assert not c.get("/api/me").json["hasServerGemini"]
+    assert client.get("/api/me").json["hasServerGemini"]
+    for bad in ("x" * 19, "x" * 201, "x" * 25 + " x", "x" * 24 + "é"):
+        assert (
+            c.post("/api/import", headers={**headers, "X-Gemini-Key": bad}).status_code
+            == 400
+        )
+    path = "/api/projects/" + upload(c, "test.py", b"print(3)").json["id"]
+    assert not calls
+    custom = {**headers, "X-Gemini-Key": own_key}
+    for endpoint in ("/design", "/cover"):
+        assert c.post(path + endpoint, headers=headers, json={}).status_code == 400
+        response = c.post(path + endpoint, headers=custom, json={})
+        assert response.status_code == 400 and own_key not in response.get_data(
+            as_text=True
+        )
+    assert calls == [own_key, own_key]
+    c.delete(path, headers=headers)
+    result = c.post(
+        "/api/import",
+        headers=custom,
+        data={"files": (io.BytesIO(b"print(3)"), "demo.py")},
+    )
+    assert calls == [own_key] * 3
+    assert own_key not in c.get("/api/projects/" + result.json["id"]).get_data(
+        as_text=True
+    )
+    with c.session_transaction() as s:
+        assert own_key not in str(s)
+    with app.app_context():
+        assert own_key not in "\n".join(db().iterdump())
+    assert own_key not in caplog.text
+    upload(client, "test.py", b"print(3)")
+    assert calls[-1] == server_key
+
+
+def test_legacy_owner_migration(tmp_path, monkeypatch):
+    import app as server
+
+    monkeypatch.setattr(server, "DATA", tmp_path)
+    with app.app_context(), db():
+        db().execute(
+            "create table projects(id text primary key,created real,published integer,meta text,files text)"
+        )
+        db().execute("insert into projects values('old',1,1,'{}','[]')")
+        server.init()
+        server.init()
+        assert db().execute("select owner_uid from projects").fetchone() == (
+            "local-admin",
+        )
+        assert "idx_projects_owner" in {
+            r[1] for r in db().execute("pragma index_list(projects)")
+        }
+
+
+def test_container_privileges(monkeypatch, tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    import demo
+
+    monkeypatch.setenv("VAULT_SANDBOX", "container")
+    monkeypatch.setattr(demo, "available", lambda: True)
+    monkeypatch.setattr(demo.os, "geteuid", lambda: 0)
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (assets / "model.pt").write_bytes(b"model")
+
+    def worker(cmd, **options):
+        assert (
+            options["user"] == "nobody"
+            and options["group"] == 65534
+            and options["extra_groups"] == []
+        )
+        assert Path(options["cwd"]).stat().st_mode & 0o777 == 0o777
+        stage = Path(options["env"]["VAULT_ASSET_DIR"])
+        assert stage != assets and (stage / "model.pt").read_bytes() == b"model"
+        assert (stage / "model.pt").stat().st_mode & 0o777 == 0o444
+        options["stdout"].write(b'{"items":[]}')
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", worker)
+    files = [{"path": "main.py", "text": "print(7)"}]
+    assert demo.run(files, demo.form_for(files), {}, {}, asset_dir=assets) == []
+
+
+def test_rate_limiter_enforces_quota(client, monkeypatch):
+    import app as server
+
+    monkeypatch.setenv("VAULT_ENFORCE_RATE_LIMIT", "1")
+    with server._RATE_LOCK:
+        server._RATE_BUCKETS.clear()
+    public = app.test_client()
+    for _ in range(10):
+        resp = public.post("/api/login", headers=headers, json={"key": "wrong"})
+        assert resp.status_code == 401
+    blocked = public.post("/api/login", headers=headers, json={"key": "wrong"})
+    assert blocked.status_code == 429
+    with server._RATE_LOCK:
+        server._RATE_BUCKETS.clear()
+
+
+def test_form_endpoint_respects_known_models(client):
+    code = b'import pickle\ndef demo():\n    return pickle.load(open("weights.pkl", "rb"))\n'
+    res = upload(client, "m.py", code)
+    pid = res.json["id"]
+    path = "/api/projects/" + pid
+    assert client.get(path + "/form").json.get("missingModels") == ["weights.pkl"]
+    assert (
+        client.patch(
+            path,
+            headers=headers,
+            json={
+                "models": [
+                    {
+                        "path": "weights.pkl",
+                        "url": "https://huggingface.co/a/b/resolve/main/weights.pkl",
+                    }
+                ]
+            },
+        ).status_code
+        == 200
+    )
+    assert "missingModels" not in client.get(path + "/form").json
+
+
+def test_firestore_users_ttl_cache_invalidation():
+    import auth
+
+    class FakeSnap:
+        def __init__(self, doc_id, data):
+            self.id = doc_id
+            self._data = data
+            self.exists = data is not None
+
+        def to_dict(self):
+            return dict(self._data) if self._data is not None else None
+
+        def get(self, key):
+            return self._data.get(key) if self._data else None
+
+    store = object.__new__(auth.FirestoreUsers)
+    store._lock = auth.threading.Lock()
+    store._user_cache = auth.OrderedDict()
+    store._handle_cache = auth.OrderedDict()
+
+    reads = {"handles": 0, "users": 0}
+    handles_db = {"alice": {"uid": "u1"}}
+    users_db = {"u1": {"uid": "u1", "handle": "alice", "name": "Alice", "photo": ""}}
+
+    class FakeCollection:
+        def __init__(self, data, counter):
+            self._data = data
+            self._counter = counter
+
+        def document(self, key):
+            class Doc:
+                def __init__(self, k):
+                    self.id = k
+
+                def get(self_doc):
+                    reads[counter] += 1
+                    return FakeSnap(self_doc.id, data.get(self_doc.id))
+
+            data = self._data
+            counter = self._counter
+            return Doc(key)
+
+    class FakeClient:
+        def get_all(self, docs):
+            reads["users"] += 1
+            return [FakeSnap(d.id, users_db.get(d.id)) for d in docs]
+
+    store.client = FakeClient()
+    store.handles = FakeCollection(handles_db, "handles")
+    store.users = FakeCollection(users_db, "users")
+
+    # First call hits Firestore; second call hits cache
+    assert store.by_handle("alice")["name"] == "Alice"
+    assert store.by_handle("alice")["name"] == "Alice"
+    assert reads == {"handles": 1, "users": 1}
+
+    # Updating cache on handle rename invalidates old handle immediately
+    updated = {"uid": "u1", "handle": "alice-ml", "name": "Alice", "photo": ""}
+    users_db["u1"] = updated
+    handles_db.pop("alice")
+    handles_db["alice-ml"] = {"uid": "u1"}
+    store._cache_user("u1", updated, old_handle="alice")
+    with pytest.raises(auth.NotFound):
+        store.by_handle("alice")
+    assert store.by_handle("alice-ml")["uid"] == "u1"

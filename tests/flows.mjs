@@ -56,11 +56,30 @@ await writeFile(
 );
 
 const key = randomBytes(32).toString("hex");
+const byok = randomBytes(24).toString("hex");
+const loginToken = randomBytes(40).toString("hex");
 const server = spawn(
   ".venv/bin/python",
   [
     "-c",
     `from app import app
+import auth, designer, os
+def verify(token, request, audience):
+    assert token == os.environ["FLOW_TOKEN"] and audience == "demo-vault"
+    return {"sub":"studio-creator","email":"maker@example.org","name":"Maker","firebase":{"sign_in_provider":"password"}}
+auth.id_token.verify_firebase_token = verify
+def design(token,files,meta,spec,hint=""):
+    assert token == os.environ["FLOW_BYOK"]
+    return {"suggested":{"title":"Studio project"},"layout":{"tag":"page","children":[{"tag":"run"},{"tag":"results"}]},"model":"Fixture","entry":spec["entry"]}
+designer.generate = design
+def cover(token, prompt, photo=False):
+    import io
+    from PIL import Image
+    assert token == os.environ["FLOW_BYOK"]
+    result=io.BytesIO()
+    Image.new("RGB",(32,32)).save(result,"PNG")
+    return result.getvalue()
+designer.generate_image = cover
 from werkzeug.serving import make_server
 srv=make_server("127.0.0.1",0,app)
 print(srv.server_port,flush=True)
@@ -72,6 +91,15 @@ srv.serve_forever()`,
       VAULT_DATA: join(folder, "data"),
       VAULT_ADMIN_KEY: key,
       GEMINI_API_KEY: "",
+      FIREBASE_WEB_CONFIG: JSON.stringify({
+        apiKey: randomBytes(20).toString("hex"),
+        projectId: "demo-vault",
+        authDomain: "demo-vault.firebaseapp.com",
+        appId: "fixture",
+      }),
+      FLOW_TOKEN: loginToken,
+      FLOW_BYOK: byok,
+      VAULT_USE_FIRESTORE: "0",
     },
   },
 );
@@ -104,9 +132,10 @@ try {
   await role("heading", "No published projects yet").waitFor();
 
   // Sign in to Admin
-  await link("Admin");
+  await link("Create your Vault");
+  await page.locator("summary").click();
   await page.getByLabel("Admin key").fill(key);
-  await click("Sign in");
+  await click("Sign in with admin key");
 
   // Import a multi-file folder
   await click("Import project");
@@ -177,7 +206,7 @@ try {
   await click("Publish project");
 
   // Drag-and-drop single Python script
-  await link("Admin");
+  await link("Studio");
   await click("Import project");
   await page.locator(".drop").evaluate((el) => {
     const d = new DataTransfer();
@@ -204,9 +233,9 @@ try {
   await page.getByText("21", { exact: true }).waitFor();
 
   // Sign out and verify public library browsing, search, filters, view toggle, theme, responsive widths
-  await link("Admin");
+  await link("Studio");
   await click("Sign out");
-  await role("heading", /Project library/).waitFor();
+  await role("heading", /Explore projects/).waitFor();
   await page.reload();
   await page.locator("article").first().waitFor();
   assert.equal(await page.locator("article").count(), 2);
@@ -227,9 +256,148 @@ try {
       "Overflow at " + width,
     );
   }
+  // Local Firebase network fixtures exercise the actual SDK without creating an account.
+  const authCalls = [];
+  const firebaseUser = {
+    localId: "studio-creator",
+    email: "maker@example.org",
+    displayName: "Maker",
+    emailVerified: false,
+  };
+  await page.route("https://identitytoolkit.googleapis.com/**", (route) => {
+    const endpoint = new URL(route.request().url()).pathname.split(":").pop();
+    authCalls.push(endpoint);
+    if (endpoint === "update")
+      assert.equal(route.request().postDataJSON().displayName, "Maker");
+    return route.fulfill({
+      json:
+        endpoint === "lookup"
+          ? { users: [firebaseUser] }
+          : {
+              ...firebaseUser,
+              idToken: loginToken,
+              refreshToken: "fixture",
+              expiresIn: "3600",
+            },
+    });
+  });
+  await page.route("https://securetoken.googleapis.com/**", (route) =>
+    route.fulfill({
+      json: {
+        access_token: loginToken,
+        expires_in: "3600",
+        refresh_token: "fixture",
+      },
+    }),
+  );
+  await page.route("https://apis.google.com/**", (route) => route.abort());
+  const usedOn = [];
+  page.on("request", (request) => {
+    if (request.headers()["x-gemini-key"])
+      usedOn.push(new URL(request.url()).pathname);
+  });
+  await page.goto(url + "/studio");
+  await role("button", "Continue with Google").waitFor();
+  await click("New to Vault? Create account");
+  await page.getByLabel("Display name").fill("Maker");
+  const password = randomBytes(12).toString("hex");
+  async function credentials() {
+    await page.getByLabel("Email", { exact: true }).fill(firebaseUser.email);
+    await page.getByLabel("Password", { exact: true }).fill(password);
+  }
+  await credentials();
+  await click("Create account");
+  await page.getByText("Free · 0/1 project", { exact: true }).waitFor();
+  assert.ok(authCalls.includes("signUp") && authCalls.includes("update"));
+  assert.equal(await page.locator(".item").count(), 0);
+  await click("Edit profile");
+  await page.getByLabel("Handle", { exact: true }).fill("maker-lab");
+  await page.getByLabel("Display name").fill("Maker Lab");
+  await click("Save profile");
+  await role("link", "@maker-lab").waitFor();
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await click("Copy Vault link");
+  await page.getByText("Link copied").waitFor();
+  assert.equal(
+    await page.evaluate(() => navigator.clipboard.readText()),
+    url + "/@maker-lab",
+  );
+  await page.setViewportSize({ width: 320, height: 860 });
+  assert.ok(
+    await page.evaluate(() => document.body.scrollWidth <= innerWidth),
+    "Studio overflow",
+  );
+  await page.getByLabel("Gemini API key").fill(byok);
+  await click("Use key");
+  await page.reload();
+  await page.getByText("Active in this tab").waitFor();
+  assert.equal(
+    await page.evaluate((k) => JSON.stringify(localStorage).includes(k), byok),
+    false,
+  );
+  await click("Import project");
+  await page
+    .locator("input[type=file]")
+    .first()
+    .setInputFiles({
+      name: "studio.py",
+      mimeType: "text/plain",
+      buffer: Buffer.from("print(2)"),
+    });
+  await role("button", "Publish project").waitFor();
+  assert.equal(
+    await page.getByLabel("Title", { exact: true }).inputValue(),
+    "Studio project",
+  );
+  await click("Redesign with Gemini");
+  await role("button", "Redesign with Gemini").waitFor();
+  await click("Generate with AI");
+  await role("button", "Image 1").waitFor();
+  await click("Publish project");
+  await role("heading", "Studio project").waitFor();
+  const projectPath = new URL(page.url()).pathname.replace(
+    "/project/",
+    "/api/projects/",
+  );
+  await link("Studio");
+  await page.getByText("Free · 1/1 project", { exact: true }).waitFor();
+  await click("Import project");
+  await role("dialog", "Upgrade to Pro (Coming soon)").waitFor();
+  await click("Back to projects");
+  await click("Sign out");
+  await role("heading", /Explore projects/).waitFor();
+  assert.deepEqual(usedOn, [
+    "/api/import",
+    projectPath + "/design",
+    projectPath + "/cover",
+  ]);
+  assert.equal(
+    await page.evaluate(
+      (k) => JSON.stringify(sessionStorage).includes(k),
+      byok,
+    ),
+    false,
+  );
+  await link("@maker-lab");
+  await role("heading", "Maker Lab").waitFor();
+  assert.equal(await page.locator("article").count(), 1);
+  assert.ok(
+    await page.evaluate(() => document.body.scrollWidth <= innerWidth),
+    "Vault overflow",
+  );
+  await link("Studio project");
+  await role("heading", "Studio project").waitFor();
+  assert.equal(await role("link", "Edit").count(), 0);
+  await link("@maker-lab");
+  await role("heading", "Maker Lab").waitFor();
+  await page.goto(url + "/admin");
+  await credentials();
+  await click("Sign in");
+  await role("heading", "Maker Lab").waitFor();
+  assert.ok(authCalls.includes("signInWithPassword"));
   assert.deepEqual(errors, []);
   console.log(
-    "Empty state, mobile, demo execution, reader, folder, notebook, drop, review, publishing and access checks passed.",
+    "Studio registration, sign-in, public profiles, Free limits, BYOK, mobile, live demos, imports, publishing and access checks passed.",
   );
 } catch (e) {
   console.error(errors, await page?.locator("body").innerText());

@@ -23,6 +23,7 @@ import {
   CopyButton,
   img,
   Link,
+  CreatorLink,
   Tags,
   type Full,
   type Source,
@@ -205,11 +206,9 @@ function FileView({
 
 export default function Reader({
   id,
-  admin,
   preview,
 }: {
   id: string;
-  admin?: boolean;
   preview?: Full;
 }) {
   const [p, set] = useState<Full | undefined>(preview);
@@ -231,6 +230,9 @@ export default function Reader({
         .then(set)
         .catch((e) => err(e.message));
   }, [id]);
+  useEffect(() => {
+    if (p && !preview) document.title = p.title + " · Vault";
+  }, [p, preview]);
   if (error)
     return (
       <div className="empty">
@@ -250,11 +252,11 @@ export default function Reader({
         <div className="row between">
           <Link className="back" to="/">
             <ArrowLeft />
-            Library
+            Explore
           </Link>
           <div className="row">
-            {admin && (
-              <Link to={"/admin?edit=" + id} className="btn">
+            {p.canEdit && (
+              <Link to={"/studio?edit=" + id} className="btn">
                 <Pencil />
                 Edit
               </Link>
@@ -265,6 +267,7 @@ export default function Reader({
       <div className="section">
         <div className="row">
           <Category name={p.category} />
+          <CreatorLink p={p} />
           {!p.published && <small>Private draft</small>}
         </div>
         <h1>{p.title}</h1>

@@ -20,6 +20,10 @@ import {
 } from "lucide-react";
 import {
   api,
+  ApiError,
+  Avatar,
+  ShareVault,
+  type User,
   categories,
   Cover,
   formatBytes,
@@ -32,6 +36,14 @@ import {
   type Project,
   type Reload,
 } from "./common";
+import {
+  config,
+  redirectToken,
+  signInWithGoogle,
+  signInWithEmail,
+  signUpWithEmail,
+  type Config,
+} from "./firebase";
 const Reader = lazy(() => import("./Reader"));
 const msg = (e: unknown) => (e as Error).message;
 type Upload = { file: File; path: string };
@@ -57,11 +69,15 @@ async function walk(entry: FileSystemEntry, items: Upload[]) {
 }
 function Importer({
   designer,
+  account,
   open,
+  onLimit,
   close,
 }: {
   designer: boolean;
+  account: { uid: string; gemini: string };
   open: (id: string) => void;
+  onLimit: () => void;
   close: () => void;
 }) {
   const file = useRef<HTMLInputElement>(null),
@@ -96,9 +112,15 @@ function Importer({
         );
       if (size > 50 * 1024 ** 2)
         throw new Error("Select up to 50 MB of files.");
-      const { id } = await api("import", "POST", body);
+      const { id } = await api(
+        "import",
+        "POST",
+        body,
+        design ? account : { uid: account.uid },
+      );
       open(id);
     } catch (e) {
+      if (e instanceof ApiError && e.code === "PLAN_LIMIT") return onLimit();
       err(msg(e));
       set(false);
     }
@@ -115,7 +137,7 @@ function Importer({
     <Modal title="Import project" close={() => !busy && close()}>
       <p>
         {designer
-          ? "Drop your code or notebook. Vault automatically generates the title, cover, and custom interactive UI — you can edit anything before publishing."
+          ? "With AI enabled, Vault sends code and documentation to Gemini. Review the generated title, cover and demo before publishing."
           : "Start a private draft from your code. You can review and edit everything before publishing."}
       </p>
       {designer && !busy && (
@@ -237,11 +259,13 @@ function Importer({
 
 function Editor({
   designer,
+  account,
   initial,
   back,
   reload,
 }: {
   designer: boolean;
+  account: { uid: string; gemini: string };
   initial: Full;
   back: () => void;
   reload: Reload;
@@ -295,18 +319,23 @@ function Editor({
     err("");
     try {
       const { title, category, summary, tags, cover } = data;
-      await api("projects/" + p.id, "PATCH", {
-        title,
-        category,
-        summary,
-        tags,
-        cover,
-        published,
-        live: !!p.live,
-        useDesign: !!p.design,
-        entry: p.demo.entry,
-        models: linkedModels,
-      });
+      await api(
+        "projects/" + p.id,
+        "PATCH",
+        {
+          title,
+          category,
+          summary,
+          tags,
+          cover,
+          published,
+          live: !!p.live,
+          useDesign: !!p.design,
+          entry: p.demo.entry,
+          models: linkedModels,
+        },
+        account,
+      );
       await reload();
       if (published) go("/project/" + p.id);
       else back();
@@ -318,7 +347,7 @@ function Editor({
   async function remove() {
     set(true);
     try {
-      await api("projects/" + p.id, "DELETE");
+      await api("projects/" + p.id, "DELETE", undefined, account);
       await reload();
       back();
     } catch (e) {
@@ -572,7 +601,7 @@ function Editor({
                   ? "Custom interactive interface tailored to this project’s code."
                   : designer
                     ? "Generate a custom interface tailored to this project’s inputs and outputs."
-                    : "Using the built-in layout. Add a Gemini API key on the server for custom designs."}
+                    : "Using the built-in layout. Add a Gemini API key in Studio for custom designs."}
               </p>
               <div className="detected-inputs">
                 {p.demo.media && (
@@ -619,6 +648,7 @@ function Editor({
                             "projects/" + p.id + "/design",
                             "POST",
                             { entry: p.demo.entry, hint },
+                            account,
                           );
                           change((old) => ({
                             ...old,
@@ -713,6 +743,7 @@ function Editor({
                       "projects/" + p.id + "/cover",
                       "POST",
                       {},
+                      account,
                     );
                     change((old) => ({
                       ...old,
@@ -788,26 +819,379 @@ function Editor({
   );
 }
 
-export default function Admin({
-  designer,
-  admin,
-  projects,
+function authMessage(error: unknown) {
+  const code = (error as { code?: string }).code;
+  if (!code?.startsWith("auth/")) return msg(error);
+  const messages: Record<string, string> = {
+    "auth/invalid-credential": "Check your email and password and try again.",
+    "auth/email-already-in-use":
+      "That email already has an account. Try signing in.",
+    "auth/weak-password":
+      "Choose a stronger password with at least 6 characters.",
+    "auth/invalid-email": "Enter a valid email address.",
+    "auth/popup-closed-by-user":
+      "Google sign-in was closed. Try again when you’re ready.",
+    "auth/too-many-requests":
+      "Too many attempts. Wait a few minutes and try again.",
+    "auth/network-request-failed": "Check your connection and try again.",
+  };
+  return (
+    messages[code] ||
+    "Sign-in couldn’t finish. Try again or use another method."
+  );
+}
+
+function Login({
+  settings,
   reload,
+  initialError,
 }: {
-  designer: boolean;
-  admin: boolean;
-  projects: Project[];
+  settings: Config;
   reload: Reload;
+  initialError: string;
 }) {
-  const [key, type] = useState(""),
-    [error, err] = useState(""),
+  const [register, toggle] = useState(false);
+  const [busy, wait] = useState(false);
+  const [error, fail] = useState(initialError);
+  async function login(action: () => Promise<string | undefined>) {
+    wait(true);
+    fail("");
+    try {
+      const idToken = await action();
+      if (idToken) await api("auth/firebase", "POST", { idToken });
+      await reload();
+    } catch (e) {
+      fail(authMessage(e));
+    } finally {
+      wait(false);
+    }
+  }
+  return (
+    <section className="panel login">
+      <img className="login-mark" src="/vault.svg" alt="" />
+      <h1>Vault Studio</h1>
+      <p>
+        Turn your code into interactive projects and share them from your own
+        Vault.
+      </p>
+      {settings.googleAuth && (
+        <button
+          disabled={busy}
+          className="btn google"
+          onClick={() => login(signInWithGoogle)}
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="#4285f4"
+              d="M22.6 12.24c0-.78-.07-1.53-.2-2.24H12v4.24h5.94a5.08 5.08 0 0 1-2.2 3.34v2.75h3.57c2.1-1.91 3.29-4.73 3.29-8.09Z"
+            />
+            <path
+              fill="#34a853"
+              d="M12 23c2.97 0 5.46-.98 7.31-2.67l-3.57-2.75c-.98.66-2.24 1.04-3.74 1.04-2.87 0-5.3-1.94-6.17-4.56H2.15v2.84A11 11 0 0 0 12 23Z"
+            />
+            <path
+              fill="#fbbc05"
+              d="M5.83 14.06a6.61 6.61 0 0 1 0-4.12V7.1H2.15a11 11 0 0 0 0 9.8Z"
+            />
+            <path
+              fill="#ea4335"
+              d="M12 5.38c1.62 0 3.06.56 4.2 1.64l3.15-3.15A10.56 10.56 0 0 0 12 1a11 11 0 0 0-9.85 6.1l3.68 2.84C6.7 7.32 9.13 5.38 12 5.38Z"
+            />
+          </svg>
+          Continue with Google
+        </button>
+      )}
+      {settings.emailAuth && (
+        <>
+          <small className="or">or use email</small>
+          <form
+            className="account-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const fields = new FormData(e.currentTarget);
+              const email = String(fields.get("email")),
+                password = String(fields.get("password"));
+              login(() =>
+                register
+                  ? signUpWithEmail(email, password, String(fields.get("name")))
+                  : signInWithEmail(email, password),
+              );
+            }}
+          >
+            {register && (
+              <label>
+                Display name
+                <input
+                  autoComplete="name"
+                  name="name"
+                  required
+                  maxLength={80}
+                  pattern=".*\S.*"
+                />
+              </label>
+            )}
+            <label>
+              Email
+              <input type="email" autoComplete="email" name="email" required />
+            </label>
+            <label>
+              Password
+              <input
+                type="password"
+                name="password"
+                autoComplete={register ? "new-password" : "current-password"}
+                required
+                minLength={register ? 6 : undefined}
+              />
+            </label>
+            <button className="btn primary" disabled={busy}>
+              {register ? "Create account" : "Sign in"}
+            </button>
+          </form>
+          <button
+            className="text-button"
+            disabled={busy}
+            onClick={() => {
+              toggle(!register);
+              fail("");
+            }}
+          >
+            {register
+              ? "Already have an account? Sign in"
+              : "New to Vault? Create account"}
+          </button>
+        </>
+      )}
+      {settings.adminKeyLogin && (
+        <details className="local-login">
+          <summary>
+            <LockKeyhole />
+            Admin key
+          </summary>
+          <form
+            className="account-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const key = new FormData(e.currentTarget).get("key");
+              login(async () => {
+                await api("login", "POST", { key });
+                return undefined;
+              });
+            }}
+          >
+            <label>
+              Admin key
+              <input
+                type="password"
+                name="key"
+                autoComplete="current-password"
+                required
+              />
+            </label>
+            <button disabled={busy} className="btn">
+              Sign in with admin key
+            </button>
+          </form>
+        </details>
+      )}
+      {busy && <small role="status">Signing in…</small>}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}
+
+type StudioData = {
+  user: User;
+  projects: Project[];
+  projectLimit: number | null;
+  designer: boolean;
+};
+
+function Profile({ data, reload }: { data: StudioData; reload: Reload }) {
+  const { user, projects, projectLimit } = data;
+  const [editing, edit] = useState(false);
+  const [busy, wait] = useState(false);
+  const [error, fail] = useState("");
+  return (
+    <section className="panel studio-profile">
+      <div className="row vault-identity">
+        <Avatar owner={user} />
+        <div className="grow">
+          <div className="row profile-name">
+            <h1>{user.name}</h1>
+            <span className="plan">
+              {projectLimit === null
+                ? "Pro · Unlimited"
+                : "Free · " + projects.length + "/" + projectLimit + " project"}
+            </span>
+          </div>
+          <Link className="creator" to={"/@" + user.handle}>
+            @{user.handle}
+          </Link>
+        </div>
+        <button
+          className="btn"
+          onClick={() => {
+            fail("");
+            edit(true);
+          }}
+        >
+          <Pencil />
+          Edit profile
+        </button>
+        <ShareVault handle={user.handle} />
+      </div>
+      {editing && (
+        <Modal title="Edit profile" close={() => edit(false)}>
+          <form
+            className="account-form"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const values = Object.fromEntries(new FormData(e.currentTarget));
+              wait(true);
+              try {
+                await api("me", "PATCH", values, { uid: user.uid });
+                await reload();
+                edit(false);
+              } catch (e) {
+                fail(msg(e));
+              } finally {
+                wait(false);
+              }
+            }}
+          >
+            <label>
+              Display name
+              <input
+                name="name"
+                defaultValue={user.name}
+                required
+                maxLength={80}
+              />
+            </label>
+            <label>
+              Handle
+              <input
+                name="handle"
+                defaultValue={user.handle}
+                readOnly={user.uid === "local-admin"}
+                required
+                minLength={3}
+                maxLength={30}
+                autoCapitalize="none"
+                autoComplete="off"
+              />
+            </label>
+            <small>
+              {user.uid === "local-admin"
+                ? "The local admin handle is fixed."
+                : "Use lowercase letters, digits and hyphens. Changing your handle changes your public link."}
+            </small>
+            {error && (
+              <p role="alert" className="error">
+                {error}
+              </p>
+            )}
+            <button disabled={busy} className="btn primary">
+              Save profile
+            </button>
+          </form>
+        </Modal>
+      )}
+    </section>
+  );
+}
+
+function GeminiKey({
+  active,
+  save,
+}: {
+  active: boolean;
+  save: (key: string) => void;
+}) {
+  const [error, fail] = useState("");
+  return (
+    <section className="panel key-panel">
+      <div className="grow">
+        <h3 className="row">
+          <Sparkles /> Gemini API key{" "}
+          <small>{active ? "Active in this tab" : "Optional"}</small>
+        </h3>
+        <p>
+          Use your own key for AI titles, covers and custom demo interfaces.
+          It’s saved only in this tab’s session and sent through Vault to Gemini
+          for AI requests.
+        </p>
+      </div>
+      {active ? (
+        <button className="btn" onClick={() => save("")}>
+          Remove key
+        </button>
+      ) : (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const key = String(new FormData(e.currentTarget).get("gemini"));
+            if (!/^[!-~]{20,200}$/.test(key))
+              return fail("Enter a valid key without spaces.");
+            fail("");
+            save(key);
+          }}
+        >
+          <div className="row">
+            <input
+              type="password"
+              name="gemini"
+              aria-label="Gemini API key"
+              placeholder="Paste Gemini API key"
+              required
+              autoComplete="off"
+            />
+            <button className="btn">Use key</button>
+          </div>
+          {error && (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          )}
+        </form>
+      )}
+    </section>
+  );
+}
+
+function Studio({ data, reload }: { data: StudioData; reload: Reload }) {
+  const { projects, user, projectLimit } = data;
+  const storageKey = "vault-gemini-" + user.uid;
+  const [gemini, setKey] = useState(
+    () => sessionStorage.getItem(storageKey) || "",
+  );
+  const designer = data.designer || !!gemini;
+  const [error, err] = useState(""),
     [upload, show] = useState(false),
+    [upgrade, promptUpgrade] = useState(false),
     [edit, set] = useState<Full>();
+  function saveKey(value: string) {
+    if (value) sessionStorage.setItem(storageKey, value);
+    else sessionStorage.removeItem(storageKey);
+    setKey(value);
+  }
+  function limit() {
+    show(false);
+    promptUpgrade(true);
+  }
   async function open(id: string) {
     show(false);
     err("");
     try {
-      set(await api("projects/" + id));
+      const detail = await api("projects/" + id);
+      if (!detail.canEdit)
+        throw new Error("Only the creator can edit this project.");
+      set(detail);
       scrollTo(0, 0);
     } catch (e) {
       err(msg(e));
@@ -815,73 +1199,52 @@ export default function Admin({
   }
   useEffect(() => {
     const id = new URLSearchParams(location.search).get("edit");
-    if (id && admin) open(id);
-  }, [admin]);
-  if (!admin)
-    return (
-      <form
-        className="panel login"
-        onSubmit={async (e) => {
-          e.preventDefault();
-          try {
-            await api("login", "POST", { key });
-            type("");
-            err("");
-            await reload();
-          } catch (e) {
-            err(msg(e));
-          }
-        }}
-      >
-        <LockKeyhole />
-        <h2>Vault admin</h2>
-        <p>Sign in to import, review, and publish projects.</p>
-        <label>
-          Admin key
-          <input
-            type="password"
-            autoComplete="current-password"
-            required
-            value={key}
-            onChange={(e) => type(e.target.value)}
-          />
-        </label>
-        {error && (
-          <p role="alert" className="error">
-            {error}
-          </p>
-        )}
-        <button className="btn primary">Sign in</button>
-      </form>
-    );
+    if (id && /^[\w-]+$/.test(id)) open(id);
+  }, []);
   if (edit)
     return (
       <Editor
         designer={designer}
+        account={{ uid: user.uid, gemini }}
         initial={edit}
         reload={reload}
         back={() => {
-          history.replaceState(null, "", "/admin");
+          history.replaceState(null, "", "/studio");
           set(undefined);
         }}
       />
     );
   return (
     <>
+      <Profile data={data} reload={reload} />
+      {(user.plan === "free" || !data.designer) && (
+        <GeminiKey active={!!gemini} save={saveKey} />
+      )}
       <div className="row between section">
         <div>
-          <h1>Manage projects</h1>
+          <h2>Your projects</h2>
           <p>
             {projects.filter((p) => p.published).length} published ·{" "}
             {projects.filter((p) => !p.published).length} drafts
           </p>
         </div>
-        <button className="btn primary" onClick={() => show(true)}>
+        <button
+          className="btn primary"
+          onClick={() =>
+            projectLimit !== null && projects.length >= projectLimit
+              ? limit()
+              : show(true)
+          }
+        >
           <Plus />
           Import project
         </button>
       </div>
-      {error && <p className="error">{error}</p>}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
       <section className="manage panel">
         {!projects.length && (
           <p className="empty">Import your first project to begin.</p>
@@ -914,17 +1277,102 @@ export default function Admin({
       <button
         className="back"
         onClick={async () => {
-          await api("logout", "POST");
-          await reload();
-          go("/");
+          saveKey("");
+          try {
+            await api("logout", "POST", undefined, { uid: user.uid });
+            go("/");
+          } catch (e) {
+            err(msg(e));
+          }
         }}
       >
         <LogOut />
         Sign out
       </button>
       {upload && (
-        <Importer designer={designer} open={open} close={() => show(false)} />
+        <Importer
+          designer={designer}
+          account={{ uid: user.uid, gemini }}
+          open={async (id) => {
+            await reload();
+            await open(id);
+          }}
+          close={() => show(false)}
+          onLimit={() => {
+            limit();
+            reload();
+          }}
+        />
+      )}
+      {upgrade && (
+        <Modal
+          title="Upgrade to Pro (Coming soon)"
+          close={() => promptUpgrade(false)}
+        >
+          <p>
+            Free includes one project, whether it’s a draft or published. Pro
+            will unlock unlimited projects and hosted AI credits.
+          </p>
+          <p>
+            You can keep editing your current project or delete it to make room
+            for a new one.
+          </p>
+          <button className="btn primary" onClick={() => promptUpgrade(false)}>
+            Back to projects
+          </button>
+        </Modal>
       )}
     </>
+  );
+}
+
+export default function Admin() {
+  const [settings, setSettings] = useState<Config>();
+  const [data, setData] = useState<StudioData | null>();
+  const [error, fail] = useState("");
+  const [redirectError, report] = useState("");
+  async function reload() {
+    try {
+      setData(await api("projects?mine=1"));
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) setData(null);
+      else fail(msg(e));
+    }
+  }
+  async function start() {
+    fail("");
+    try {
+      const options = await config();
+      setSettings(options);
+      if (options.googleAuth) {
+        try {
+          const idToken = await redirectToken();
+          if (idToken) await api("auth/firebase", "POST", { idToken });
+        } catch (e) {
+          report(authMessage(e));
+        }
+      }
+      await reload();
+    } catch (e) {
+      fail(msg(e));
+    }
+  }
+  useEffect(() => {
+    start();
+  }, []);
+  if (error)
+    return (
+      <div className="empty">
+        <p role="alert">{error}</p>
+        <button className="btn" onClick={start}>
+          Try again
+        </button>
+      </div>
+    );
+  if (!settings || data === undefined) return <p>Opening Studio…</p>;
+  return data ? (
+    <Studio key={data.user.uid} data={data} reload={reload} />
+  ) : (
+    <Login settings={settings} initialError={redirectError} reload={reload} />
   );
 }

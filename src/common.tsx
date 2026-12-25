@@ -21,7 +21,16 @@ export const categories = [
   "NLP",
   "Python",
 ];
+export type Creator = { name: string; handle: string; photo: string };
+export type User = Creator & {
+  uid: string;
+  email: string;
+  plan: "free" | "pro";
+};
 export type Project = {
+  ownerHandle: string;
+  ownerName: string;
+  canEdit?: boolean;
   id: string;
   title: string;
   category: string;
@@ -112,12 +121,33 @@ export function formatBytes(bytes: number) {
   return (bytes / (1024 * 1024)).toFixed(1) + " MB";
 }
 export type Reload = () => Promise<void>;
-export async function api(path: string, method = "GET", data?: unknown) {
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public status: number,
+    public code?: string,
+  ) {
+    super(message);
+  }
+}
+export async function api(
+  path: string,
+  method = "GET",
+  data?: unknown,
+  studio?: { uid: string; gemini?: string },
+) {
   const form = data instanceof FormData;
   const r = await fetch("/api/" + path, {
     method,
+    redirect: "error",
     headers: {
       "X-Vault": "1",
+      ...(studio ? { "X-Vault-Account": encodeURIComponent(studio.uid) } : {}),
+      ...(studio?.gemini &&
+      method === "POST" &&
+      /^(import|projects\/[\w-]+\/(design|cover))$/.test(path)
+        ? { "X-Gemini-Key": studio.gemini }
+        : {}),
       ...(!form && data ? { "Content-Type": "application/json" } : {}),
     },
     body: form ? data : JSON.stringify(data),
@@ -126,7 +156,11 @@ export async function api(path: string, method = "GET", data?: unknown) {
     .json()
     .catch(() => ({ error: "Vault could not read the response." }));
   if (!r.ok || value.error)
-    throw new Error(value.error || "Something went wrong. Please retry.");
+    throw new ApiError(
+      value.error || "Something went wrong. Please retry.",
+      r.status,
+      value.code,
+    );
   return value;
 }
 export function go(path: string) {
@@ -300,5 +334,56 @@ export function Tags({ tags, max = 10 }: { tags: string[]; max?: number }) {
         <span title={tags.slice(max).join(", ")}>+{tags.length - max}</span>
       )}
     </div>
+  );
+}
+
+export function Avatar({ owner }: { owner: Creator }) {
+  const [failed, fail] = useState(false);
+  return owner.photo && !failed ? (
+    <img
+      className="avatar"
+      alt=""
+      referrerPolicy="no-referrer"
+      src={owner.photo}
+      onError={() => fail(true)}
+    />
+  ) : (
+    <span aria-hidden className="avatar">
+      {[...owner.name][0]?.toUpperCase()}
+    </span>
+  );
+}
+
+export function CreatorLink({ p }: { p: Project }) {
+  return (
+    <Link className="creator" title={p.ownerName} to={"/@" + p.ownerHandle}>
+      @{p.ownerHandle}
+    </Link>
+  );
+}
+
+export function ShareVault({ handle }: { handle: string }) {
+  const [copied, confirm] = useState(false);
+  const url = location.origin + "/@" + handle;
+  return (
+    <button
+      type="button"
+      className="btn"
+      title={url}
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(url);
+          confirm(true);
+          setTimeout(() => confirm(false), 1800);
+        } catch {
+          window.prompt("Copy your Vault link", url);
+        }
+      }}
+    >
+      {copied ? <Check /> : <Copy />}
+      <span aria-live="polite">
+        {copied ? "Link copied" : "Copy Vault link"}
+      </span>
+    </button>
   );
 }

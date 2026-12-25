@@ -1,16 +1,26 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "buildCommand": "",
-  "outputDirectory": "public",
+  "outputDirectory": "landing",
   "redirects": [
     {
-      "source": "/",
-      "destination": "https://vault-699927035255.asia-south1.run.app/",
+      "source": "/studio",
+      "destination": "https://vault-699927035255.asia-south1.run.app/studio",
       "permanent": false
     },
     {
-      "source": "/:path+",
-      "destination": "https://vault-699927035255.asia-south1.run.app/:path+",
+      "source": "/admin",
+      "destination": "https://vault-699927035255.asia-south1.run.app/studio",
+      "permanent": false
+    },
+    {
+      "source": "/project/:id",
+      "destination": "https://vault-699927035255.asia-south1.run.app/project/:id",
+      "permanent": false
+    },
+    {
+      "source": "/@:handle",
+      "destination": "https://vault-699927035255.asia-south1.run.app/@:handle",
       "permanent": false
     }
   ]

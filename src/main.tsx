@@ -6,7 +6,7 @@ import {
   ChevronDown,
   LayoutGrid,
   List,
-  LockKeyhole,
+  ArrowUpRight,
   Moon,
   Search,
   Sun,
@@ -26,26 +26,20 @@ import {
   Format,
   Tags,
   type Project,
+  type Creator,
+  Avatar,
+  CreatorLink,
+  ShareVault,
 } from "./common";
-import Admin from "./Admin";
+const Admin = lazy(() => import("./Admin"));
 const loadReader = () => import("./Reader");
 const Reader = lazy(loadReader);
-const prefetched = new Set<string>();
-function warmProject(id: string) {
-  loadReader();
-  if (prefetched.has(id)) return;
-  prefetched.add(id);
-  fetch("/api/projects/" + id, { headers: { "X-Vault": "1" } }).catch(() => {
-    prefetched.delete(id);
-  });
-}
-
 function Card({ p }: { p: Project }) {
   return (
     <article
       className="card"
-      onPointerEnter={() => warmProject(p.id)}
-      onFocus={() => warmProject(p.id)}
+      onPointerEnter={() => loadReader()}
+      onFocus={() => loadReader()}
     >
       <div className="media">
         <Cover p={p} />
@@ -53,6 +47,7 @@ function Card({ p }: { p: Project }) {
       <div className="info">
         <div className="row between meta">
           <Category name={p.category} />
+          <CreatorLink p={p} />
         </div>
         <h2>
           <Link to={"/project/" + p.id} title={p.title}>
@@ -79,8 +74,9 @@ function Card({ p }: { p: Project }) {
 function App() {
   const [path, setPath] = useState(location.pathname);
   const [data, setData] = useState<{
-    admin: boolean;
-    designer: boolean;
+    owner?: Creator;
+    route: string;
+    signedIn?: boolean;
     projects: Project[];
   }>();
   const [error, err] = useState("");
@@ -90,21 +86,36 @@ function App() {
   const [search, query] = useState("");
   const [sort, order] = useState("Newest first");
   const input = useRef<HTMLInputElement>(null);
-  const isAdmin = path === "/admin";
-
+  const studio = path === "/admin" || path === "/studio";
+  const handle = path.match(/^\/@([^/]+)\/?$/)?.[1];
   const id = path.match(/^\/project\/([\w-]+)$/)?.[1];
-  async function reload() {
-    try {
-      setData(await api("projects"));
-      err("");
-    } catch (e) {
-      err((e as Error).message);
-    }
-  }
+  const studioLink = studio || id || handle || data?.signedIn;
+  const [attempt, retry] = useState(0);
   useEffect(() => {
-    reload();
+    let current = true;
+    err("");
+    setData(undefined);
+    if (studio || id) return;
+    api(handle ? "vaults/" + encodeURIComponent(handle) : "projects")
+      .then((value) => {
+        if (current) setData({ ...value, route: path });
+      })
+      .catch((e) => {
+        if (current)
+          err(
+            handle && e.status === 404
+              ? "This Vault is unavailable."
+              : e.message,
+          );
+      });
+    return () => {
+      current = false;
+    };
+  }, [path, attempt]);
+  useEffect(() => {
     function visit() {
       setPath(location.pathname);
+      reset();
       window.scrollTo(0, 0);
     }
     function shortcut(e: KeyboardEvent) {
@@ -143,20 +154,24 @@ function App() {
     requestAnimationFrame(() => root.classList.remove("theme-switching"));
   }, [dark]);
   useEffect(() => {
-    document.title =
-      "Vault — " +
-      (isAdmin
-        ? "Admin"
-        : id
-          ? data?.projects.find((p) => p.id === id)?.title || "Project"
-          : "Project library");
-  }, [path, data]);
+    if (!id)
+      document.title =
+        (studio ? "Studio" : handle ? "@" + handle : "Explore") + " · Vault";
+  }, [path]);
   const all = (data?.projects || []).filter((p) => p.published);
   const base = all;
   const filtered = base.filter(
     (p) =>
       (cat === "All projects" || p.category === cat) &&
-      [p.title, p.summary, p.category, p.format, ...p.tags]
+      [
+        p.title,
+        p.summary,
+        p.category,
+        p.format,
+        p.ownerHandle,
+        p.ownerName,
+        ...p.tags,
+      ]
         .join(" ")
         .toLowerCase()
         .includes(search.trim().toLowerCase()),
@@ -180,9 +195,9 @@ function App() {
             Vault
           </Link>
           <nav onClick={reset}>
-            <Link to="/" className={!isAdmin ? "active" : ""}>
+            <Link to="/" className={path === "/" ? "active" : ""}>
               <LibraryBig />
-              Library
+              Explore
             </Link>
           </nav>
           <div className="row actions">
@@ -197,45 +212,62 @@ function App() {
             </button>
             <i aria-hidden="true" />
             <Link
-              className="btn admin"
-              to="/admin"
-              title="Admin"
-              aria-label="Admin"
+              className={"btn admin" + (studioLink ? "" : " primary")}
+              to="/studio"
+              title="Studio"
+              aria-label={studioLink ? "Studio" : "Create your Vault"}
             >
-              {data?.admin ? <Settings2 /> : <LockKeyhole />}
-              <span>Admin</span>
+              {studioLink ? <Settings2 /> : <ArrowUpRight />}
+              <span>{studioLink ? "Studio" : "Create your Vault"}</span>
             </Link>
           </div>
         </div>
       </header>
       <main id="main" className="wrap">
-        {error ? (
-          <div className="empty">
-            <p>{error}</p>
-            <button className="btn" onClick={reload}>
-              Try again
-            </button>
-          </div>
-        ) : !data ? (
-          <p>Loading library…</p>
-        ) : isAdmin ? (
-          <Admin {...data} reload={reload} />
+        {studio ? (
+          <Suspense fallback={<p>Opening Studio…</p>}>
+            <Admin />
+          </Suspense>
         ) : id ? (
           <Suspense fallback={<p>Opening project…</p>}>
-            <Reader key={id} id={id} admin={data.admin} />
+            <Reader key={id} id={id} />
           </Suspense>
+        ) : error ? (
+          <div className="empty">
+            <p>{error}</p>
+            <button className="btn" onClick={() => retry(attempt + 1)}>
+              Try again
+            </button>
+            <Link to="/">Back to Explore</Link>
+          </div>
+        ) : data?.route !== path ? (
+          <p>Loading projects…</p>
         ) : (
           <>
             <div className="intro row between">
-              <div>
-                <h1>
-                  Project library
-                  <span className="count">{base.length}</span>
-                </h1>
-                <p>
-                  Try an experiment, change the inputs, and see what happens.
-                </p>
-              </div>
+              {data.owner ? (
+                <div className="row vault-identity">
+                  <Avatar owner={data.owner} />
+                  <div className="grow">
+                    <h1>{data.owner.name}</h1>
+                    <p>
+                      @{data.owner.handle} · {base.length} published{" "}
+                      {base.length === 1 ? "project" : "projects"}
+                    </p>
+                  </div>
+                  <ShareVault handle={data.owner.handle} />
+                </div>
+              ) : (
+                <div>
+                  <h1>
+                    Explore projects
+                    <span className="count">{base.length}</span>
+                  </h1>
+                  <p>
+                    Try an experiment, change the inputs, and see what happens.
+                  </p>
+                </div>
+              )}
               <label className="search">
                 <Search />
                 <input
@@ -324,8 +356,8 @@ function App() {
                     Clear filters
                   </button>
                 ) : (
-                  <Link className="btn" to="/admin">
-                    Open admin
+                  <Link className="btn" to={handle ? "/" : "/studio"}>
+                    {handle ? "Explore projects" : "Open Studio"}
                   </Link>
                 )}
               </div>

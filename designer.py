@@ -211,11 +211,10 @@ def parse_page(xml, spec):
     return page
 
 
-def generate(data, files, meta, spec, hint=""):
-    token = key(data)
+def generate(token, files, meta, spec, hint=""):
     if not token:
         raise ImportProblem(
-            "Add the Gemini API key on the server to design a custom interface."
+            "Add a Gemini API key in Studio to design a custom interface."
         )
     snippets = []
     remaining = 52000
@@ -265,6 +264,8 @@ def generate(data, files, meta, spec, hint=""):
                 if part.get("type") == "text"
             )
         xml = text[text.index("<page") : text.rindex("</page>") + 7]
+        if token in xml:
+            raise ValueError
         layout = parse_page(xml, spec)
         suggestion = {}
         for k in ("title", "summary", "category", "coverPrompt", "samplePhotoPrompt"):
@@ -296,10 +297,9 @@ def generate(data, files, meta, spec, hint=""):
         ) from None
 
 
-def generate_image(data, prompt, photo=False):
-    token = key(data)
+def generate_image(token, prompt, photo=False):
     if not token:
-        raise ImportProblem("Add the Gemini API key on the server to generate images.")
+        raise ImportProblem("Add a Gemini API key in Studio to generate images.")
     directive = (
         f"Clean, realistic natural photograph: {prompt}. Natural lighting, sharp focus, no text, no watermarks, wide 16:9 framing."
         if photo

@@ -41,6 +41,18 @@ MODEL_EXTS = {
 _locks_guard = threading.Lock()
 _project_locks: dict[str, threading.Lock] = {}
 _in_progress: set[tuple[str, str]] = set()
+_storage_gen = 0
+
+
+def storage_generation() -> int:
+    with _locks_guard:
+        return _storage_gen
+
+
+def bump_storage_generation() -> None:
+    global _storage_gen
+    with _locks_guard:
+        _storage_gen += 1
 
 
 def _lock_for(pid: str) -> threading.Lock:
@@ -202,6 +214,8 @@ def cached_file(data: Path, pid: str, relpath: str) -> Path:
 
 
 def status_for(data: Path, pid: str, configs: list[dict]) -> list[dict]:
+    with _locks_guard:
+        active = set(_in_progress)
     items = []
     for cfg in configs or []:
         rel = cfg["path"]
@@ -213,7 +227,7 @@ def status_for(data: Path, pid: str, configs: list[dict]) -> list[dict]:
                 "host": cfg.get("host") or urlsplit(cfg["url"]).hostname or "",
                 "cached": exists,
                 "sizeBytes": f.stat().st_size if exists else 0,
-                "downloading": (pid, rel) in _in_progress,
+                "downloading": (pid, rel) in active,
             }
         )
     return items
@@ -273,7 +287,8 @@ def _download_one(data: Path, pid: str, cfg: dict) -> dict:
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     url = cfg["url"]
-    _in_progress.add((pid, rel))
+    with _locks_guard:
+        _in_progress.add((pid, rel))
     tmp_path = None
     try:
         with httpx.Client(timeout=httpx.Timeout(20.0, read=120.0)) as client:
@@ -317,6 +332,7 @@ def _download_one(data: Path, pid: str, cfg: dict) -> dict:
                     os.replace(tmp_path, dest)
                     tmp_path = None
                     evict_lru(data, protect_pid=pid)
+                    bump_storage_generation()
                     return {
                         "path": rel,
                         "cached": True,
@@ -333,7 +349,8 @@ def _download_one(data: Path, pid: str, cfg: dict) -> dict:
             f"Network error while downloading {rel}. Check the link and try again."
         ) from None
     finally:
-        _in_progress.discard((pid, rel))
+        with _locks_guard:
+            _in_progress.discard((pid, rel))
         if tmp_path and tmp_path.exists():
             try:
                 tmp_path.unlink()
@@ -353,3 +370,6 @@ def clear_project_storage(data: Path, pid: str) -> None:
     for folder in (data / "models" / pid, data / "assets" / pid):
         if folder.exists():
             shutil.rmtree(folder, ignore_errors=True)
+    with _locks_guard:
+        _project_locks.pop(pid, None)
+    bump_storage_generation()

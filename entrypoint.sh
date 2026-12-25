@@ -3,6 +3,10 @@ set -euo pipefail
 
 DATA_DIR="${VAULT_DATA:-/data}"
 mkdir -p "$DATA_DIR"
+if [[ "$(id -u)" == "0" ]]; then
+  chmod 0700 "$DATA_DIR"
+  [[ -d /mnt ]] && chmod 0700 /mnt || true
+fi
 if [[ -n "${VAULT_STORAGE:-}" ]]; then
   mkdir -p "$VAULT_STORAGE"
 fi

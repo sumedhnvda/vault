@@ -1582,3 +1582,225 @@ pre {
 .notebook .prose h2:first-child {
   margin-top: 0;
 }
+
+/* Creator profiles and Studio */
+.creator,
+.text-button {
+  color: var(--brand);
+  font-size: 13px;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.creator:hover,
+.text-button:hover {
+  text-decoration: underline;
+}
+.meta .creator {
+  position: relative;
+  z-index: 1;
+  color: var(--gray);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.meta .cat {
+  flex: none;
+}
+.reader .section > .row {
+  flex-wrap: wrap;
+}
+.vault-identity {
+  gap: 15px;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.intro .vault-identity {
+  flex: 1;
+  align-self: center;
+}
+.vault-identity .grow {
+  flex: 1 1 200px;
+}
+.vault-identity h1 {
+  display: block;
+  font-size: 30px;
+}
+.vault-identity p {
+  margin-top: 4px;
+}
+.avatar {
+  display: grid;
+  place-items: center;
+  width: 62px;
+  height: 62px;
+  flex: none;
+  object-fit: cover;
+  background: var(--tint);
+  color: var(--brand);
+  font-size: 25px;
+  border-radius: 50%;
+  font-weight: 650;
+}
+.profile-name {
+  flex-wrap: wrap;
+  margin-bottom: 5px;
+}
+.plan {
+  display: inline-block;
+  color: var(--brand);
+  background: var(--tint);
+  font-weight: 570;
+  padding: 5px 10px;
+  border-radius: 20px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.key-panel {
+  margin: 15px 0 38px;
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+.key-panel .grow {
+  flex-basis: 340px;
+}
+.key-panel form {
+  width: min(100%, 355px);
+}
+.key-panel svg {
+  color: var(--brand);
+}
+.key-panel input {
+  min-width: 0;
+}
+.key-panel h3 {
+  flex-wrap: wrap;
+}
+.key-panel p {
+  max-width: 67ch;
+  font-size: 13px;
+  margin-top: 7px;
+}
+.login {
+  margin: 0 auto;
+  padding: 28px 32px;
+  max-width: 420px;
+  gap: 16px;
+}
+.login > img.login-mark {
+  width: 42px;
+}
+.login h1 {
+  font-size: 28px;
+}
+.login p {
+  font-size: 14px;
+}
+.login .btn {
+  min-height: 43px;
+}
+.google {
+  gap: 12px;
+}
+.account-form {
+  display: grid;
+  gap: 14px;
+}
+.account-form .btn {
+  width: 100%;
+}
+.account-form label {
+  gap: 6px;
+  font-size: 13px;
+}
+.or {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.or:before,
+.or:after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.local-login {
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.local-login summary {
+  color: var(--gray);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.local-login summary svg {
+  width: 14px;
+}
+.local-login form {
+  margin-top: 14px;
+}
+@media (max-width: 960px) {
+  .intro .vault-identity {
+    align-self: stretch;
+  }
+}
+@media (max-width: 650px) {
+  .avatar {
+    width: 46px;
+    height: 46px;
+    font-size: 20px;
+  }
+  .vault-identity {
+    gap: 10px;
+  }
+  .vault-identity .grow {
+    flex: 1 1 calc(100% - 58px);
+  }
+  .vault-identity h1 {
+    font-size: 23px;
+  }
+  .vault-identity .btn {
+    font-size: 12px;
+    padding: 0 9px;
+    gap: 5px;
+  }
+  .studio-profile,
+  .key-panel,
+  .login {
+    padding: 18px;
+  }
+  .key-panel {
+    gap: 12px;
+  }
+  .profile-name {
+    gap: 6px;
+  }
+  .admin span {
+    display: inline;
+    font-size: 12px;
+  }
+  .admin.btn svg {
+    display: none;
+  }
+  header nav {
+    margin-left: 15px;
+  }
+}
+@media (max-width: 400px) {
+  .admin.btn.primary span {
+    display: none;
+  }
+  .admin.btn.primary:after {
+    content: "Studio";
+  }
+  .vault-identity .btn svg {
+    display: none;
+  }
+}
