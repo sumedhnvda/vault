@@ -7,6 +7,7 @@ import {
   Image,
   NotebookText,
   Pencil,
+  Settings2,
   CodeXml,
   CirclePlay,
 } from "lucide-react";
@@ -259,10 +260,16 @@ export default function Reader({
           </Link>
           <div className="row">
             {p.canEdit && (
-              <Link to={"/studio?edit=" + id} className="btn">
-                <Pencil />
-                Edit
-              </Link>
+              <>
+                <Link to="/studio" className="btn">
+                  <Settings2 />
+                  Studio
+                </Link>
+                <Link to={"/studio?edit=" + id} className="btn">
+                  <Pencil />
+                  Edit
+                </Link>
+              </>
             )}
           </div>
         </div>

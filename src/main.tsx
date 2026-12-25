@@ -88,7 +88,8 @@ function App() {
   const studio = path === "/admin" || path === "/studio";
   const handle = path.match(/^\/@([^/]+)\/?$/)?.[1];
   const id = path.match(/^\/project\/([\w-]+)$/)?.[1];
-  const studioLink = studio || id || handle || data?.signedIn;
+  const studioLink = !!data?.signedIn;
+  const explore = !studio && !handle && !id;
   const [attempt, retry] = useState(0);
   useEffect(() => {
     let current = true;
@@ -189,11 +190,15 @@ function App() {
       </a>
       <header>
         <div className="wrap top">
-          <Link to={handle ? "/@" + handle : "/"} className="brand">
+          <Link
+            to={handle ? "/@" + handle : studio ? "/studio" : "/"}
+            className="brand"
+          >
             <img src="/vault.svg" alt="" />
             Vault
+            {studio && <span className="plan">Studio</span>}
           </Link>
-          {!handle && (
+          {explore && (
             <nav onClick={reset}>
               <Link to="/" className={path === "/" ? "active" : ""}>
                 <LibraryBig />
@@ -211,7 +216,7 @@ function App() {
             >
               {dark ? <Sun /> : <Moon />}
             </button>
-            {!handle && (
+            {explore && (
               <>
                 <i aria-hidden="true" />
                 <Link

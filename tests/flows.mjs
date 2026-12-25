@@ -391,12 +391,14 @@ try {
   await link("Studio project");
   await role("heading", "Studio project").waitFor();
   assert.equal(await role("link", "Edit").count(), 0);
+  assert.equal(await role("link", "Studio").count(), 0);
   await link("@maker-lab");
   await role("heading", "Maker Lab").waitFor();
   await page.goto(url + "/admin");
   await credentials();
   await click("Sign in");
   await role("heading", "Maker Lab").waitFor();
+  assert.equal(await role("link", "Studio").count(), 0);
   assert.ok(authCalls.includes("signInWithPassword"));
   assert.deepEqual(errors, []);
   console.log(
