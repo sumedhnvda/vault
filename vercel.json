@@ -4,8 +4,13 @@
   "outputDirectory": "public",
   "redirects": [
     {
-      "source": "/:path*",
-      "destination": "https://vault-699927035255.asia-south1.run.app/:path*",
+      "source": "/",
+      "destination": "https://vault-699927035255.asia-south1.run.app/",
+      "permanent": false
+    },
+    {
+      "source": "/:path+",
+      "destination": "https://vault-699927035255.asia-south1.run.app/:path+",
       "permanent": false
     }
   ]
