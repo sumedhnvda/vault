@@ -9,7 +9,7 @@ from PIL import Image
 
 temp = tempfile.TemporaryDirectory()
 os.environ.update(VAULT_DATA=temp.name, VAULT_SAMPLES="0", VAULT_ADMIN_KEY="test-only")
-from app import app, db
+from app import _invalidate_cache, app, db
 from importer import ImportProblem, analyze, fetch_notebook, remote_url
 
 headers = {"X-Vault": "1"}
@@ -20,6 +20,7 @@ def client():
     app.testing = True
     with app.app_context(), db():
         db().execute("delete from projects")
+    _invalidate_cache()
     c = app.test_client()
     assert (
         c.post("/api/login", headers=headers, json={"key": "test-only"}).status_code

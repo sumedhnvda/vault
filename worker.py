@@ -44,12 +44,30 @@ def run(data):
     packages_dir = os.environ.get("VAULT_PACKAGES_DIR", "/packages")
     work_base = Path(os.environ.get("VAULT_WORK_DIR", "/tmp"))
     sys.path.insert(0, packages_dir)
-    import cv2
-    import numpy as np
-    from PIL import Image
-
-    cv2.setNumThreads(1)
     warnings.simplefilter("ignore")
+    all_source = "\n".join([*data["blocks"], *data["project"].values()])
+    needs_cv2 = "cv2" in all_source
+    needs_pil = bool(data["photo"]) or any(
+        tok in all_source for tok in ("PIL", "Image", "matplotlib", "seaborn")
+    )
+    needs_np = needs_cv2 or any(tok in all_source for tok in ("numpy", "np."))
+    cv2 = None
+    np = None
+    Image = None
+    if needs_cv2:
+        import cv2 as _cv2
+
+        _cv2.setNumThreads(1)
+        cv2 = _cv2
+    if needs_np:
+        import numpy as _np
+
+        np = _np
+    if needs_pil:
+        from PIL import Image as _Image
+
+        Image = _Image
+
     items = []
     root = work_base / "project"
     root.mkdir(parents=True, exist_ok=True)
@@ -87,9 +105,13 @@ def run(data):
     photo = None
     visitor_photo = str(work_base / "visitor.png")
     if data["photo"]:
+        if Image is None:
+            from PIL import Image as _Image
+
+            Image = _Image
         photo = Image.open(io.BytesIO(base64.b64decode(data["photo"]))).convert("RGB")
         photo.thumbnail((1280, 1280))
-        photo.save(visitor_photo)
+        photo.save(visitor_photo, compress_level=1)
     if spec.get("media") and photo is None:
         raise ValueError("Choose an image first.")
 
@@ -98,31 +120,40 @@ def run(data):
             return
         im.thumbnail((1280, 1000))
         buf = io.BytesIO()
-        im.save(buf, "PNG")
+        im.save(buf, "PNG", compress_level=1)
         items.append({"png": base64.b64encode(buf.getvalue()).decode()})
 
     def show(v, bgr=False):
+        nonlocal Image
         if v is None:
             return
-        if isinstance(v, Image.Image):
+        if Image is not None and isinstance(v, Image.Image):
             picture(v)
             return
         if (
-            isinstance(v, np.ndarray)
+            np is not None
+            and isinstance(v, np.ndarray)
             and v.ndim in (2, 3)
             and v.dtype == np.uint8
             and (v.ndim == 2 or v.shape[2] in (3, 4))
         ):
+            if Image is None:
+                from PIL import Image as _Image
+
+                Image = _Image
             picture(
                 Image.fromarray(
-                    cv2.cvtColor(v, cv2.COLOR_BGR2RGB) if bgr and v.ndim == 3 else v
+                    cv2.cvtColor(v, cv2.COLOR_BGR2RGB)
+                    if bgr and cv2 is not None and v.ndim == 3
+                    else v
                 )
             )
         elif isinstance(v, dict):
             for k, item in list(v.items())[:10]:
                 show(f"{k}: {item}")
-        elif isinstance(v, tuple) and any(
-            isinstance(x, (Image.Image, np.ndarray)) for x in v
+        elif isinstance(v, tuple) and (
+            (Image is not None and any(isinstance(x, Image.Image) for x in v))
+            or (np is not None and any(isinstance(x, np.ndarray) for x in v))
         ):
             for item in v[:8]:
                 show(item)
@@ -133,9 +164,14 @@ def run(data):
                 items.append({"text": str(v).strip()[:10000]})
 
     def figures(*args, **kwargs):
+        nonlocal Image
         plt = sys.modules.get("matplotlib.pyplot")
         if not plt:
             return
+        if Image is None:
+            from PIL import Image as _Image
+
+            Image = _Image
         for num in plt.get_fignums()[:5]:
             fig = plt.figure(num)
             buf = io.BytesIO()
@@ -147,13 +183,13 @@ def run(data):
         import matplotlib.pyplot as plt
 
         plt.show = figures
-    cv2.imshow = lambda title, image, *args: show(image, True)
-    cv2.waitKey = lambda *args: 27
-    cv2.destroyAllWindows = lambda: None
-    Image.Image.show = lambda self, *a, **kw: picture(self)
+    if cv2 is not None:
+        cv2.imshow = lambda title, image, *args: show(image, True)
+        cv2.waitKey = lambda *args: 27
+        cv2.destroyAllWindows = lambda: None
+    if Image is not None:
+        Image.Image.show = lambda self, *a, **kw: picture(self)
     if spec.get("media") == "image" and not spec.get("imageArg"):
-        read = cv2.imread
-        op = Image.open
         primary = spec.get("imageName")
 
         def replace(src):
@@ -163,8 +199,12 @@ def run(data):
                 else src
             )
 
-        cv2.imread = lambda src, *a, **kw: read(replace(src), *a, **kw)
-        Image.open = lambda src, *a, **kw: op(replace(src), *a, **kw)
+        if cv2 is not None:
+            read = cv2.imread
+            cv2.imread = lambda src, *a, **kw: read(replace(src), *a, **kw)
+        if Image is not None:
+            op = Image.open
+            Image.open = lambda src, *a, **kw: op(replace(src), *a, **kw)
 
     def chosen(kind):
         return {
@@ -239,8 +279,13 @@ def run(data):
             if (
                 file.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
                 and file.is_file()
+                and not file.is_symlink()
                 and before.get(file) != file.stat().st_mtime_ns
             ):
+                if Image is None:
+                    from PIL import Image as _Image
+
+                    Image = _Image
                 picture(Image.open(io.BytesIO(file.read_bytes())))
     return {"items": items[:16]}
 

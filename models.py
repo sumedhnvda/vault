@@ -151,7 +151,9 @@ def validate_models_config(items) -> list[dict]:
 
 def _is_public_ip(ip_str: str) -> bool:
     ip = ipaddress.ip_address(ip_str)
-    return not (
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not (
         ip.is_private
         or ip.is_loopback
         or ip.is_link_local

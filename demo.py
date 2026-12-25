@@ -2,6 +2,7 @@
 
 import ast
 import base64
+import hashlib
 import json
 import os
 import re
@@ -10,12 +11,82 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections import OrderedDict
 from pathlib import Path
 
 from importer import ASSETS, ImportProblem
 
 ROOT = Path(__file__).resolve().parent
 SLOTS = threading.BoundedSemaphore(2)
+_CACHE_LOCK = threading.Lock()
+_RUN_CACHE: OrderedDict[str, list[dict]] = OrderedDict()
+_RUN_CACHE_MAX = 256
+_FORM_CACHE: OrderedDict[str, dict] = OrderedDict()
+_FORM_CACHE_MAX = 256
+
+
+def clear_caches():
+    with _CACHE_LOCK:
+        _RUN_CACHE.clear()
+        _FORM_CACHE.clear()
+
+
+def _dir_fingerprint(folder):
+    if not folder or not Path(folder).is_dir():
+        return ""
+    parts = []
+    for p in sorted(Path(folder).rglob("*")):
+        if p.is_file() and not p.name.startswith(".dl-"):
+            st = p.stat()
+            parts.append(f"{p.relative_to(folder)}:{st.st_size}:{st.st_mtime_ns}")
+    return "|".join(parts)
+
+
+def is_deterministic(blocks):
+    """Conservatively classify whether code blocks are safe to cache by input hash."""
+    for src in blocks:
+        try:
+            tree = ast.parse(re.sub(r"(?m)^[ \t]*[%!].*$", "", src))
+        except (SyntaxError, ValueError, RecursionError):
+            return False
+        uses_random = False
+        has_seed = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if root in ("time", "datetime", "secrets", "uuid"):
+                        return False
+                    if root == "random":
+                        uses_random = True
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root = node.module.split(".")[0]
+                if root in ("time", "datetime", "secrets", "uuid"):
+                    return False
+                if root == "random":
+                    uses_random = True
+            elif isinstance(node, ast.Call):
+                fn = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+                if fn in ("urandom", "randbytes", "SystemRandom"):
+                    return False
+                if fn in ("seed", "default_rng", "manual_seed"):
+                    has_seed = True
+                if fn in (
+                    "random",
+                    "randint",
+                    "randrange",
+                    "choice",
+                    "shuffle",
+                    "uniform",
+                    "normal",
+                    "randn",
+                    "rand",
+                ):
+                    uses_random = True
+        if uses_random and not has_seed:
+            return False
+    return True
+
 
 # Names with a natural, safe range get a slider. Other numbers stay editable.
 RANGES = {
@@ -81,6 +152,36 @@ def detect_missing_models(files, known_paths=()):
 
 
 def form_for(files, entry=None, fallback_example=None, known_models=()):
+    cache_key = hashlib.sha256(
+        json.dumps(
+            {
+                "entry": entry,
+                "fallback": fallback_example,
+                "known": sorted(known_models),
+                "files": [
+                    (
+                        f["path"],
+                        f.get("image"),
+                        f.get("text"),
+                        [
+                            c.get("source")
+                            for c in f.get("cells", [])
+                            if c.get("kind") == "code"
+                        ]
+                        if "cells" in f
+                        else None,
+                    )
+                    for f in files
+                ],
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    with _CACHE_LOCK:
+        cached = _FORM_CACHE.get(cache_key)
+        if cached is not None:
+            _FORM_CACHE.move_to_end(cache_key)
+            return json.loads(json.dumps(cached))
     choices = [f for f in files if f["path"].lower().endswith((".py", ".ipynb"))]
     default = next(
         (f for f in choices if Path(f["path"]).name == "demo.py"), choices[0]
@@ -236,6 +337,10 @@ def form_for(files, entry=None, fallback_example=None, known_models=()):
     missing = detect_missing_models(files, known_models)
     if missing:
         spec["missingModels"] = missing
+    with _CACHE_LOCK:
+        _FORM_CACHE[cache_key] = json.loads(json.dumps(spec))
+        if len(_FORM_CACHE) > _FORM_CACHE_MAX:
+            _FORM_CACHE.popitem(last=False)
     return spec
 
 
@@ -361,9 +466,50 @@ def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None)
                 "min", -1e9
             ) <= v <= field.get("max", 1e9):
                 raise ImportProblem("Check the number for " + field["label"] + ".")
+            if type(field["value"]) is int and field.get("step", 1) >= 1:
+                if isinstance(v, float):
+                    if not v.is_integer():
+                        raise ImportProblem(
+                            "Enter a whole number for " + field["label"] + "."
+                        )
+                    v = int(v)
         elif type(v) != type(field["value"]) or (isinstance(v, str) and len(v) > 2000):
             raise ImportProblem("Check the value for " + field["label"] + ".")
         params[name] = v
+
+    target = next(f for f in files if f["path"] == spec["entry"])
+    blocks = sources(target)
+    photo_bytes = photo or images.get(spec.get("example"))
+    cacheable = is_deterministic(blocks)
+    run_key = None
+    if cacheable:
+        h = hashlib.sha256()
+        h.update(
+            json.dumps(
+                {
+                    "entry": spec["entry"],
+                    "params": params,
+                    "project": {f["path"]: f["text"] for f in files if "text" in f},
+                    "blocks": blocks,
+                    "assets": _dir_fingerprint(asset_dir),
+                    "models": _dir_fingerprint(model_dir),
+                },
+                sort_keys=True,
+            ).encode()
+        )
+        if photo_bytes:
+            h.update(hashlib.sha256(photo_bytes).digest())
+        for f in files:
+            if "image" in f and f["image"] in images:
+                h.update(f["path"].encode())
+                h.update(hashlib.sha256(images[f["image"]]).digest())
+        run_key = h.hexdigest()
+        with _CACHE_LOCK:
+            hit = _RUN_CACHE.get(run_key)
+            if hit is not None:
+                _RUN_CACHE.move_to_end(run_key)
+                return [dict(item) for item in hit]
+
     if not SLOTS.acquire(blocking=False):
         raise ImportProblem("Two demos are running. Try again in a moment.")
     try:
@@ -372,16 +518,19 @@ def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None)
             return base64.b64encode(raw).decode() if raw else None
 
         project = {f["path"]: f["text"] for f in files if "text" in f}
-        media = {f["path"]: encode(images[f["image"]]) for f in files if "image" in f}
-        target = next(f for f in files if f["path"] == spec["entry"])
+        media = {
+            f["path"]: encode(images[f["image"]])
+            for f in files
+            if "image" in f and f["image"] in images
+        }
         payload = dict(
             project=project,
             media=media,
             spec=spec,
             params=params,
-            blocks=sources(target),
+            blocks=blocks,
             notebook="cells" in target,
-            photo=encode(photo or images.get(spec.get("example"))),
+            photo=encode(photo_bytes),
         )
         with (
             tempfile.TemporaryFile() as out,
@@ -423,7 +572,7 @@ def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None)
                 items = report["items"]
                 if not isinstance(items, list):
                     raise ValueError
-                return [
+                cleaned = [
                     {"text": o["text"][:10000]}
                     if isinstance(o.get("text"), str)
                     else {"png": o["png"]}
@@ -433,6 +582,12 @@ def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None)
                         isinstance(o.get("text"), str) or isinstance(o.get("png"), str)
                     )
                 ]
+                if run_key is not None:
+                    with _CACHE_LOCK:
+                        _RUN_CACHE[run_key] = [dict(item) for item in cleaned]
+                        if len(_RUN_CACHE) > _RUN_CACHE_MAX:
+                            _RUN_CACHE.popitem(last=False)
+                return cleaned
             except (KeyError, ValueError, RecursionError) as e:
                 if isinstance(e, ImportProblem):
                     raise

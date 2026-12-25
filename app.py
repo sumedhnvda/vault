@@ -1,13 +1,15 @@
 import base64
+import hashlib
 import json
 import os
 import secrets
 import sqlite3
+import threading
 import time
 from datetime import timedelta
 from pathlib import Path
 
-from flask import Flask, abort, g, request, send_from_directory, session
+from flask import Flask, Response, abort, g, request, send_from_directory, session
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -55,10 +57,30 @@ app.config.update(
 )
 
 
+_MEM_LOCK = threading.Lock()
+_PROJECT_CACHE: dict[str, tuple[float, bool, dict, list, str]] = {}
+_LIST_CACHE: dict[bool, list] = {}
+_IMG_CACHE: dict[tuple[str, int], tuple[bytes, str, bool]] = {}
+_REVISION = 0
+
+
+def _invalidate_cache(pid=None):
+    global _REVISION
+    with _MEM_LOCK:
+        _REVISION += 1
+        _LIST_CACHE.clear()
+        if pid is None:
+            _PROJECT_CACHE.clear()
+            _IMG_CACHE.clear()
+        else:
+            _PROJECT_CACHE.pop(pid, None)
+            for k in [k for k in _IMG_CACHE if k[0] == pid]:
+                _IMG_CACHE.pop(k, None)
+
+
 def db():
     if "db" not in g:
         g.db = sqlite3.connect(DATA / "vault.db", timeout=10)
-        g.db.execute("pragma journal_mode=wal")
         g.db.execute("pragma busy_timeout=5000")
         g.db.execute("pragma foreign_keys=on")
     return g.db
@@ -96,13 +118,16 @@ def store(pid, data, published=False, created=None, assets=None):
             "insert into images values(?,?,?)",
             [(pid, i, blob) for i, blob in enumerate(images)],
         )
+    _invalidate_cache(pid)
 
 
 def init():
+    db().execute("pragma journal_mode=wal")
     db().executescript("""
     create table if not exists projects (id text primary key, created real, published integer, meta text, files text);
     create table if not exists images (pid text references projects on delete cascade, idx integer, image blob, primary key(pid,idx));
     create table if not exists settings (key text primary key);
+    create index if not exists idx_projects_pub_created on projects(published, created desc);
     """)
     if db().execute("select 1 from settings where key='initialized'").fetchone():
         return
@@ -136,7 +161,7 @@ def headers(response):
             "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:",
         }
     )
-    if request.path.startswith("/api/"):
+    if request.path.startswith("/api/") and "Cache-Control" not in response.headers:
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -180,20 +205,55 @@ def logout():
     return {"ok": True}
 
 
+def _load_project(pid, admin):
+    with _MEM_LOCK:
+        cached = _PROJECT_CACHE.get(pid)
+    if cached is not None:
+        created, pub, meta, files, rev = cached
+        if not pub and not admin:
+            return None
+        return created, pub, meta, files, rev
+    row = (
+        db()
+        .execute(
+            "select created,published,meta,files from projects where id=? and (published or ?)",
+            (pid, admin),
+        )
+        .fetchone()
+    )
+    if not row:
+        return None
+    created, pub, meta_s, files_s = row
+    meta = json.loads(meta_s)
+    files = json.loads(files_s)
+    rev = hashlib.sha256((meta_s + files_s).encode()).hexdigest()[:16]
+    with _MEM_LOCK:
+        if len(_PROJECT_CACHE) >= 128:
+            _PROJECT_CACHE.pop(next(iter(_PROJECT_CACHE)))
+        _PROJECT_CACHE[pid] = (created, bool(pub), meta, files, rev)
+    return created, bool(pub), meta, files, rev
+
+
 @app.get("/api/projects")
 def projects():
     admin = bool(session.get("admin"))
-    rows = db().execute(
-        "select id, created, published, json_remove(meta,'$.design','$.designDraft','$.designError') from projects where published or ? order by created desc",
-        (admin,),
-    )
+    with _MEM_LOCK:
+        cached = _LIST_CACHE.get(admin)
+    if cached is None:
+        rows = db().execute(
+            "select id, created, published, json_remove(meta,'$.design','$.designDraft','$.designError') from projects where published or ? order by created desc",
+            (admin,),
+        )
+        cached = [
+            dict(json.loads(meta), id=pid, created=created, published=bool(pub))
+            for pid, created, pub, meta in rows
+        ]
+        with _MEM_LOCK:
+            _LIST_CACHE[admin] = cached
     return {
         "admin": admin,
         "designer": bool(designer.key(DATA)) if admin else False,
-        "projects": [
-            dict(json.loads(meta), id=pid, created=created, published=bool(pub))
-            for pid, created, pub, meta in rows
-        ],
+        "projects": cached,
     }
 
 
@@ -203,6 +263,7 @@ def add_image(pid, meta, raw):
     with db():
         db().execute("insert into images values(?,?,?)", (pid, idx, blob))
     meta["images"] = idx + 1
+    _invalidate_cache(pid)
     return str(idx)
 
 
@@ -296,43 +357,84 @@ def upload():
             db().execute(
                 "update projects set meta=? where id=?", (json.dumps(meta), pid)
             )
+        _invalidate_cache(pid)
     return {"id": pid}, 201
 
 
 @app.get("/api/projects/<pid>/images/<int:idx>")
 def image(pid, idx):
-    row = (
-        db()
-        .execute(
-            "select image from images join projects on pid=id where pid=? and idx=? and (published or ?)",
-            (pid, idx, bool(session.get("admin"))),
+    admin = bool(session.get("admin"))
+    with _MEM_LOCK:
+        hit = _IMG_CACHE.get((pid, idx))
+    if hit is not None:
+        blob, etag, pub = hit
+        if not pub and not admin:
+            abort(404)
+    else:
+        row = (
+            db()
+            .execute(
+                "select image, published from images join projects on pid=id where pid=? and idx=? and (published or ?)",
+                (pid, idx, admin),
+            )
+            .fetchone()
         )
-        .fetchone()
+        if not row:
+            abort(404)
+        blob, pub = row[0], bool(row[1])
+        etag = '"' + hashlib.sha256(blob).hexdigest()[:16] + '"'
+        with _MEM_LOCK:
+            if len(_IMG_CACHE) >= 128:
+                _IMG_CACHE.pop(next(iter(_IMG_CACHE)))
+            _IMG_CACHE[(pid, idx)] = (blob, etag, pub)
+    if pub and request.headers.get("If-None-Match") == etag:
+        return Response(
+            status=304,
+            headers={
+                "ETag": etag,
+                "Cache-Control": "public, max-age=31536000, immutable",
+            },
+        )
+    cache_hdr = "public, max-age=31536000, immutable" if pub else "no-store"
+    return Response(
+        blob,
+        status=200,
+        headers={
+            "Content-Type": "image/webp",
+            "ETag": etag,
+            "Cache-Control": cache_hdr,
+        },
     )
-    if not row:
-        abort(404)
-    return row[0], 200, {"Content-Type": "image/webp"}
 
 
 @app.route("/api/projects/<pid>", methods=["GET", "PATCH", "DELETE"])
 def detail(pid):
-    row = (
-        db()
-        .execute(
-            "select created,published,meta,files from projects where id=? and (published or ?)",
-            (pid, bool(session.get("admin"))),
+    admin = bool(session.get("admin"))
+    if request.method == "GET":
+        loaded = _load_project(pid, admin)
+        if not loaded:
+            abort(404)
+        created, pub, orig_meta, files, _ = loaded
+        meta = dict(orig_meta)
+    else:
+        row = (
+            db()
+            .execute(
+                "select created,published,meta,files from projects where id=? and (published or ?)",
+                (pid, admin),
+            )
+            .fetchone()
         )
-        .fetchone()
-    )
-    if not row:
-        abort(404)
-    created, pub, meta, files = row
-    meta = json.loads(meta)
-    files = json.loads(files)
+        if not row:
+            abort(404)
+        created, pub, meta, files = row
+        meta = json.loads(meta)
+        files = json.loads(files)
     if request.method == "DELETE":
         with db():
             db().execute("delete from projects where id=?", (pid,))
         models.clear_project_storage(STORAGE, pid)
+        _invalidate_cache(pid)
         return {"ok": True}
     if request.method == "PATCH":
         changes = request.json
@@ -404,6 +506,7 @@ def detail(pid):
                 "update projects set meta=?,published=? where id=?",
                 (json.dumps(meta), pub, pid),
             )
+        _invalidate_cache(pid)
     known_models = [m["path"] for m in meta.get("bundledModels", [])] + [
         m["path"] for m in meta.get("models", [])
     ]
@@ -443,6 +546,7 @@ def regenerate(pid):
             "update projects set meta=json_set(meta,'$.designDraft',json(?)) where id=?",
             (json.dumps(page), pid),
         )
+    _invalidate_cache(pid)
     return page
 
 
@@ -462,6 +566,7 @@ def generate_cover(pid):
     meta["cover"] = idx
     with db():
         db().execute("update projects set meta=? where id=?", (json.dumps(meta), pid))
+    _invalidate_cache(pid)
     return {"cover": idx, "images": meta["images"]}
 
 
@@ -489,17 +594,10 @@ def download_models(pid):
 @app.post("/api/projects/<pid>/run")
 def run_demo(pid):
     admin = bool(session.get("admin"))
-    row = (
-        db()
-        .execute(
-            "select meta,files from projects where id=? and (published or ?)",
-            (pid, admin),
-        )
-        .fetchone()
-    )
-    if not row:
+    loaded = _load_project(pid, admin)
+    if not loaded:
         abort(404)
-    meta, files = map(json.loads, row)
+    _, _, meta, files, rev = loaded
     if not admin and not meta.get("live", False):
         abort(403)
     linked = meta.get("models", [])
@@ -507,7 +605,8 @@ def run_demo(pid):
         return {
             "error": "Download the required model weights before running this demo."
         }, 409
-    models.touch_cached(STORAGE, pid, linked)
+    if linked:
+        models.touch_cached(STORAGE, pid, linked)
     if request.content_length and request.content_length > 9 * 1024**2:
         raise ImportProblem("Use an image smaller than 8 MB.")
     entry = meta.get("entry")
@@ -529,10 +628,19 @@ def run_demo(pid):
         if len(raw) > 8 * 1024**2:
             raise ImportProblem("Use an image smaller than 8 MB.")
         photo = raster(raw)
-    images = {
-        str(i): image
-        for i, image in db().execute("select idx,image from images where pid=?", (pid,))
-    }
+    needed_idxs = {f["image"] for f in files if "image" in f}
+    if spec.get("example") is not None:
+        needed_idxs.add(str(spec["example"]))
+    images = {}
+    if needed_idxs:
+        placeholders = ",".join("?" for _ in needed_idxs)
+        images = {
+            str(i): img_blob
+            for i, img_blob in db().execute(
+                f"select idx,image from images where pid=? and idx in ({placeholders})",
+                (pid, *[int(x) for x in needed_idxs]),
+            )
+        }
     return {
         "items": demo.run(
             files,

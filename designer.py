@@ -30,6 +30,57 @@ def key(data):
     )
 
 
+def _rel_lum(r: int, g: int, b: int) -> float:
+    def lin(c: int) -> float:
+        v = c / 255.0
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+
+
+def _contrast(c1: tuple[int, int, int], c2: tuple[int, int, int]) -> float:
+    l1, l2 = _rel_lum(*c1), _rel_lum(*c2)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _mix(
+    c1: tuple[int, int, int], p: float, c2: tuple[int, int, int]
+) -> tuple[int, int, int]:
+    return tuple(round(a * p + b * (1.0 - p)) for a, b in zip(c1, c2))
+
+
+def safe_accent(hex_color: str) -> str:
+    """Clamp accent brightness so button fill, light highlight, and dark highlight all meet WCAG AA (>= 4.5:1)."""
+    r = int(hex_color[1:3], 16)
+    g = int(hex_color[3:5], 16)
+    b = int(hex_color[5:7], 16)
+
+    def ok(rgb: tuple[int, int, int]) -> bool:
+        btn_bg = _mix(rgb, 0.76, (12, 14, 20))
+        light_hi = _mix(rgb, 0.76, (21, 24, 31))
+        dark_hi = _mix(rgb, 0.44, (255, 255, 255))
+        return (
+            _contrast((255, 255, 255), btn_bg) >= 4.5
+            and _contrast(light_hi, (255, 255, 255)) >= 4.5
+            and _contrast(dark_hi, (27, 29, 35)) >= 4.5
+        )
+
+    if ok((r, g, b)):
+        return hex_color
+    lo, hi = 0.0, 1.0
+    best = (0, 0, 0)
+    for _ in range(18):
+        mid = (lo + hi) / 2.0
+        cand = (int(r * mid), int(g * mid), int(b * mid))
+        if ok(cand):
+            best = cand
+            lo = mid
+        else:
+            hi = mid
+    return f"#{best[0]:02x}{best[1]:02x}{best[2]:02x}"
+
+
 def parse_page(xml, spec):
     if not isinstance(xml, str) or len(xml) > 20000 or "<!" in xml:
         raise ValueError
@@ -122,9 +173,28 @@ def parse_page(xml, spec):
     page = visit(root)
     if seen != required:
         raise ValueError
+    # Enforce narrowed slider [min, max] bounds on any numeric presets for the same field.
+    slider_bounds: dict[str, tuple[float, float]] = {}
+
+    def collect_bounds(node):
+        if node["tag"] == "field" and "min" in node and "max" in node:
+            slider_bounds[node["name"]] = (node["min"], node["max"])
+        for child in node.get("children", []):
+            collect_bounds(child)
+
+    def check_presets(node):
+        if node["tag"] == "preset" and node["name"] in slider_bounds:
+            lo, hi = slider_bounds[node["name"]]
+            if not (lo <= node["value"] <= hi):
+                raise ValueError
+        for child in node.get("children", []):
+            check_presets(child)
+
+    collect_bounds(page)
+    check_presets(page)
     accent = root.get("accent", "")
     if re.fullmatch("#[0-9a-fA-F]{6}", accent):
-        page["accent"] = accent
+        page["accent"] = safe_accent(accent)
     page["intro"] = root.get("intro", "")[:300]
     for attr, limit in (
         ("title", 100),

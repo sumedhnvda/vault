@@ -28,11 +28,25 @@ import {
   type Project,
 } from "./common";
 import Admin from "./Admin";
-const Reader = lazy(() => import("./Reader"));
+const loadReader = () => import("./Reader");
+const Reader = lazy(loadReader);
+const prefetched = new Set<string>();
+function warmProject(id: string) {
+  loadReader();
+  if (prefetched.has(id)) return;
+  prefetched.add(id);
+  fetch("/api/projects/" + id, { headers: { "X-Vault": "1" } }).catch(() => {
+    prefetched.delete(id);
+  });
+}
 
 function Card({ p }: { p: Project }) {
   return (
-    <article className="card">
+    <article
+      className="card"
+      onPointerEnter={() => warmProject(p.id)}
+      onFocus={() => warmProject(p.id)}
+    >
       <div className="media">
         <Cover p={p} />
       </div>
