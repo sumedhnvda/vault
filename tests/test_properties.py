@@ -603,17 +603,14 @@ def test_prop_gzip_roundtrip_identity(payload):
 @settings(max_examples=65)
 @given(
     setup_cap=st.integers(0, 6),
-    cover_cap=st.integers(0, 4),
     steps=st.lists(
-        st.tuples(st.integers(0, 2), st.booleans(), st.booleans(), st.booleans()),
+        st.tuples(st.integers(0, 2), st.booleans(), st.booleans()),
         min_size=1,
         max_size=18,
     ),
 )
-def test_prop_global_reservations_follow_verified_user_and_budget(
-    setup_cap, cover_cap, steps
-):
-    """Exercise real SQLite transactions over arbitrary logins, pauses and cover requests."""
+def test_prop_global_reservations_follow_verified_user_and_budget(setup_cap, steps):
+    """Exercise real SQLite transactions over arbitrary logins, pauses and unified AI setups."""
     import sqlite3
     from contextlib import closing
 
@@ -624,12 +621,10 @@ def test_prop_global_reservations_follow_verified_user_and_budget(
         pytest.MonkeyPatch.context() as env,
     ):
         env.setenv("VAULT_GLOBAL_FREE_AI_SETUPS", str(setup_cap))
-        env.setenv("VAULT_GLOBAL_FREE_AI_COVERS", str(cover_cap))
         conn.execute("create table settings(key text primary key, value text)")
         users = auth.SQLiteUsers(lambda: conn)
         setups = [0] * 3
-        covers = [0] * 3
-        for i, verified, paused, want_cover in steps:
+        for i, verified, paused in steps:
             uid = "creator" + str(i)
             users.sign_in(
                 {
@@ -644,12 +639,8 @@ def test_prop_global_reservations_follow_verified_user_and_budget(
             allowed = (
                 verified and not paused and setups[i] < 3 and sum(setups) < setup_cap
             )
-            image = allowed and want_cover and not covers[i] and sum(covers) < cover_cap
-            assert users.claim_free_ai(uid, 3, 1, want_cover) == (allowed, image)
+            assert users.claim_free_ai(uid, 3) is allowed
             setups[i] += int(allowed)
-            covers[i] += int(image)
             state = users.guard.get()
             assert state["globalFreeAiSetupsUsed"] == sum(setups) <= setup_cap
-            assert state["globalFreeCoversUsed"] == sum(covers) <= cover_cap
             assert users.get(uid)["freeAiSetupsUsed"] == setups[i]
-            assert users.get(uid)["freeCoversUsed"] == covers[i]

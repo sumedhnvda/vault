@@ -314,11 +314,11 @@ try {
   await page.getByText("Free · 0/3 projects", { exact: true }).waitFor();
   assert.ok(authCalls.includes("signUp") && authCalls.includes("update"));
   assert.ok(authCalls.includes("sendOobCode"));
-  await page.getByText(/verify your email and sign in again/).waitFor();
+  await page.getByText(/verify your email and sign in again/i).waitFor();
   await click("Import project");
   await page
     .locator("dialog")
-    .getByText(/verify your email/)
+    .getByText(/verify your email/i)
     .waitFor();
   assert.equal(await page.locator("dialog input[type=checkbox]").count(), 0);
   await click("Close dialog");
@@ -467,8 +467,7 @@ try {
   assert.deepEqual(await goal("Projects"), [5, 3000]);
   assert.equal(await page.locator(".metric").count(), 6);
   await role("heading", "Traffic & Cost Guard").waitFor();
-  assert.deepEqual(await goal("UI setups"), [0, 500]);
-  assert.deepEqual(await goal("covers"), [0, 100]);
+  assert.deepEqual(await goal("AI setups"), [0, 500]);
   const notice = "Thanks for your patience while we add capacity.";
   await page.getByLabel("Banner message").fill(notice);
   await click("Save");
@@ -481,7 +480,7 @@ try {
   await visitor.goto(notebookUrl);
   const runDemo = visitor.getByRole("button", { name: "Run demo" });
   await runDemo.waitFor();
-  await toggleGuard("Pause heavy live runs", true);
+  await toggleGuard("Pause live runs (Compute)", true);
   await runDemo.click();
   await visitor.getByText(/demo runner is under high load/).waitFor();
   await visitor.reload();
@@ -493,7 +492,7 @@ try {
   await visitor.getByRole("button", { name: "View code" }).click();
   await visitor.locator(".code").waitFor();
   await toggleGuard("Pause new signups", true);
-  await toggleGuard("Pause free hosted AI", true);
+  await toggleGuard("Pause free AI (AI access)", true);
   await visitor.goto(url + "/@maker-lab");
   await visitor.getByText(notice).waitFor();
   await visitor.getByRole("link", { name: "Studio project" }).waitFor();
@@ -514,13 +513,13 @@ try {
   });
   assert.equal(authResponse.status(), 200);
   await visitor.reload();
-  await visitor.getByText(/Free hosted AI is temporarily paused/).waitFor();
+  await visitor.getByText(/Free AI setup is temporarily paused/).waitFor();
   await page.reload();
   await role("heading", "Traffic & Cost Guard").waitFor();
   assert.equal(await page.getByLabel("Banner message").inputValue(), notice);
   await toggleGuard("Pause new signups", false);
-  await toggleGuard("Pause heavy live runs", false);
-  await toggleGuard("Pause free hosted AI", false);
+  await toggleGuard("Pause live runs (Compute)", false);
+  await toggleGuard("Pause free AI (AI access)", false);
   await visitor.goto(notebookUrl);
   await runDemo.waitFor();
   assert.equal(await visitor.getByText(notice).count(), 0);

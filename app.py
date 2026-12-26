@@ -252,7 +252,6 @@ def free_plan():
         "freeProjectLimit": free_project_limit(),
         "freeHostingDays": auth.free_hosting_days(),
         "freeAiSetups": auth.free_limit("AI_SETUPS", 3),
-        "freeAiCovers": auth.free_limit("AI_COVERS", 1),
     }
 
 
@@ -604,15 +603,12 @@ def account(user):
         "isOwner": session.get("is_owner") is True,
         "freeHostingUntil": user["freeHostingUntil"],
         "freeAiSetupsRemaining": remaining,
-        "freeCoversRemaining": max(0, plan["freeAiCovers"] - user["freeCoversUsed"]),
         "user": user,
         "projectCount": project_count(user["uid"]),
         "projectLimit": None if pro else plan["freeProjectLimit"],
         "hasServerGemini": pro and has_key,
         "freeAiSetupAvailable": not pro and has_key and remaining > 0 and not reason,
         "freeAiPausedReason": reason,
-        "freeCoversPaused": state["globalFreeCoversUsed"]
-        >= state["globalFreeCoversCap"],
         "notice": active_notice(state),
     }
 
@@ -687,7 +683,6 @@ def overview():
         "createdAt",
         "freeHostingUntil",
         "freeAiSetupsUsed",
-        "freeCoversUsed",
     )
     directory = {}
     for user in users.list_all():
@@ -770,7 +765,6 @@ def overview():
         "totalViews": sum(p["views"] for p in projects),
         "totalRuns": sum(p["runs"] for p in projects),
         "totalFreeAiSetupsUsed": sum(u["freeAiSetupsUsed"] for u in records),
-        "totalFreeCoversUsed": sum(u["freeCoversUsed"] for u in records),
         "dbSizeBytes": db().execute("pragma page_count").fetchone()[0]
         * db().execute("pragma page_size").fetchone()[0],
         "storageSizeBytes": storage_size(),
@@ -1023,26 +1017,32 @@ def upload():
         data = ((file.filename, file.read()) for file in request.files.getlist("files"))
     meta, files, images, assets = analyze_bundle(data)
     meta["live"] = True
+    custom_cover = None
+    if "cover" in request.files and request.files["cover"].filename:
+        raw_cover_upload = request.files["cover"].read(8 * 1024**2 + 1)
+        if len(raw_cover_upload) > 8 * 1024**2:
+            raise ImportProblem("Use a cover image smaller than 8 MB.")
+        if raw_cover_upload:
+            custom_cover = raster(raw_cover_upload)
     pid = secrets.token_hex(8)
     store(pid, (meta, files, images), uid, limit, assets=assets)
+    changed = False
+    if custom_cover is not None:
+        idx = int(meta.get("images", 0))
+        with db():
+            db().execute("insert into images values(?,?,?)", (pid, idx, custom_cover))
+        meta["images"] = idx + 1
+        meta["cover"] = str(idx)
+        changed = True
     known = [m["path"] for m in meta.get("bundledModels", [])]
     spec = demo.form_for(files, known_models=known)
-    changed = False
     wants_design = request.form.get("design", "yes") != "no"
-    cover_allowed = True
     hosted_free = wants_design and not token and user["plan"] == "free"
     if hosted_free and user.get("emailVerified") is True:
         server_token = designer.key(DATA)
         if server_token:
             plan = free_plan()
-            ui_allowed, cover_allowed = users.claim_free_ai(
-                uid,
-                plan["freeAiSetups"],
-                plan["freeAiCovers"],
-                want_cover=not meta.get("cover")
-                or (spec.get("media") == "image" and "example" not in spec),
-            )
-            if ui_allowed:
+            if users.claim_free_ai(uid, plan["freeAiSetups"]):
                 token = server_token
     if token and wants_design:
         try:
@@ -1058,13 +1058,10 @@ def upload():
             changed = True
             # Auto-generate a realistic sample photo if a CV script was uploaded without one.
             if (
-                cover_allowed
-                and spec.get("media") == "image"
+                spec.get("media") == "image"
                 and "example" not in spec
                 and suggested.get("samplePhotoPrompt")
             ):
-                # A failed sample request also spends the single hosted image attempt.
-                cover_allowed = not hosted_free
                 try:
                     raw_sample = designer.generate_image(
                         token, suggested["samplePhotoPrompt"], photo=True
@@ -1111,11 +1108,7 @@ def upload():
                             meta["previewOutputs"] = preview_out
                     except ImportProblem:
                         pass
-                if (
-                    cover_allowed
-                    and not meta.get("cover")
-                    and suggested.get("coverPrompt")
-                ):
+                if not meta.get("cover") and suggested.get("coverPrompt"):
                     try:
                         raw_cover = designer.generate_image(
                             token, suggested["coverPrompt"], photo=False
@@ -1364,6 +1357,24 @@ def generate_cover(pid):
     if not prompt:
         prompt = f"{meta.get('title', 'Machine learning project')} — {meta.get('summary', '')}"
     raw = designer.generate_image(gemini_key(), prompt, photo=False)
+    idx = add_image(pid, meta, raw)
+    meta["cover"] = idx
+    with db():
+        db().execute("update projects set meta=? where id=?", (json.dumps(meta), pid))
+    _invalidate_caches(pid)
+    return {"cover": idx, "images": meta["images"]}
+
+
+@app.post("/api/projects/<pid>/cover/upload")
+def upload_cover(pid):
+    _rate_limit("cover_upload", session["uid"], 20, 300)
+    _, _, _, meta, _ = load_project(pid, edit=True)
+    file = request.files.get("cover")
+    if not file or not file.filename:
+        raise ImportProblem("Choose a PNG, JPG, or WebP cover image.")
+    raw = file.read(8 * 1024**2 + 1)
+    if not raw or len(raw) > 8 * 1024**2:
+        raise ImportProblem("Use a cover image smaller than 8 MB.")
     idx = add_image(pid, meta, raw)
     meta["cover"] = idx
     with db():

@@ -8,6 +8,7 @@ import {
   FileUp,
   FolderOpen,
   HardDriveDownload,
+  ImagePlus,
   Link2,
   LoaderCircle,
   LockKeyhole,
@@ -84,11 +85,13 @@ function Importer({
   close: () => void;
 }) {
   const file = useRef<HTMLInputElement>(null),
-    dir = useRef<HTMLInputElement>(null);
+    dir = useRef<HTMLInputElement>(null),
+    coverRef = useRef<HTMLInputElement>(null);
   const [busy, set] = useState(false),
     [drag, over] = useState(false),
     [error, err] = useState("");
   const [design, enable] = useState(designer);
+  const [coverFile, setCoverFile] = useState<File | null>(null);
   const [url, link] = useState("");
   async function upload(items: Upload[], url = "") {
     set(true);
@@ -107,6 +110,7 @@ function Importer({
       body.append("files", file, path);
     }
     body.set("design", design ? "yes" : "no");
+    if (coverFile) body.append("cover", coverFile, coverFile.name);
     if (url) body.set("url", url);
     try {
       if (!url && !body.has("files"))
@@ -158,7 +162,7 @@ function Importer({
             checked={design}
             onChange={(e) => enable(e.target.checked)}
           />
-          Generate a title, summary and custom demo UI with Gemini
+          Generate title, cover and custom demo UI with Gemini
         </label>
       )}
       {busy ? (
@@ -235,6 +239,46 @@ function Importer({
               onChange={(e) => pick(e.target)}
             />
           </div>
+          <div className="row between cover-pick">
+            <small>
+              {coverFile
+                ? "Cover: " + coverFile.name
+                : "Optional: attach your own cover image"}
+            </small>
+            <div className="row">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => coverRef.current?.click()}
+              >
+                <ImagePlus />
+                {coverFile ? "Change cover" : "Upload cover"}
+              </button>
+              {coverFile && (
+                <button
+                  type="button"
+                  className="icon"
+                  aria-label="Remove cover image"
+                  onClick={() => setCoverFile(null)}
+                >
+                  <X />
+                </button>
+              )}
+            </div>
+            <input
+              hidden
+              ref={coverRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              onChange={(e) => {
+                const f = e.target.files?.[0] || null;
+                e.target.value = "";
+                if (f && f.size > 8 * 1024 ** 2)
+                  return err("Use a cover image smaller than 8 MB.");
+                setCoverFile(f);
+              }}
+            />
+          </div>
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -288,7 +332,39 @@ function Editor({
     [confirm, ask] = useState(false);
   const [hint, describe] = useState(""),
     [generating, generate] = useState(false),
-    [painting, setPainting] = useState(false);
+    [painting, setPainting] = useState(false),
+    [uploadingCover, setUploadingCover] = useState(false),
+    [coverDrag, setCoverDrag] = useState(false);
+  const coverInput = useRef<HTMLInputElement>(null);
+  async function uploadCustomCover(file: File) {
+    if (!file.type.startsWith("image/"))
+      return err("Choose a PNG, JPG, or WebP image.");
+    if (file.size > 8 * 1024 ** 2)
+      return err("Use a cover image smaller than 8 MB.");
+    err("");
+    set(true);
+    setUploadingCover(true);
+    try {
+      const body = new FormData();
+      body.append("cover", file, file.name);
+      const res = await api(
+        "projects/" + p.id + "/cover/upload",
+        "POST",
+        body,
+        account,
+      );
+      change((old) => ({
+        ...old,
+        cover: res.cover,
+        images: res.images,
+      }));
+    } catch (e) {
+      err(msg(e));
+    } finally {
+      set(false);
+      setUploadingCover(false);
+    }
+  }
   const [linkedModels, setLinkedModels] = useState<ExternalModel[]>(
     p.models || [],
   );
@@ -741,41 +817,83 @@ function Editor({
         <aside className="panel">
           <div className="row between designbox-head">
             <h3>Project cover</h3>
-            {designer && (
+            <div className="row">
               <button
                 type="button"
                 className="btn cover-ai-btn"
                 disabled={busy}
-                onClick={async () => {
-                  err("");
-                  set(true);
-                  setPainting(true);
-                  try {
-                    const res = await api(
-                      "projects/" + p.id + "/cover",
-                      "POST",
-                      {},
-                      account,
-                    );
-                    change((old) => ({
-                      ...old,
-                      cover: res.cover,
-                      images: res.images,
-                    }));
-                  } catch (e) {
-                    err(msg(e));
-                  } finally {
-                    set(false);
-                    setPainting(false);
-                  }
-                }}
+                onClick={() => coverInput.current?.click()}
               >
-                {painting ? <LoaderCircle className="spin" /> : <Sparkles />}
-                {painting ? "Generating…" : "Generate with AI"}
+                {uploadingCover ? (
+                  <LoaderCircle className="spin" />
+                ) : (
+                  <ImagePlus />
+                )}
+                {uploadingCover ? "Uploading…" : "Upload"}
               </button>
-            )}
+              {designer && (
+                <button
+                  type="button"
+                  className="btn cover-ai-btn"
+                  disabled={busy}
+                  onClick={async () => {
+                    err("");
+                    set(true);
+                    setPainting(true);
+                    try {
+                      const res = await api(
+                        "projects/" + p.id + "/cover",
+                        "POST",
+                        {},
+                        account,
+                      );
+                      change((old) => ({
+                        ...old,
+                        cover: res.cover,
+                        images: res.images,
+                      }));
+                    } catch (e) {
+                      err(msg(e));
+                    } finally {
+                      set(false);
+                      setPainting(false);
+                    }
+                  }}
+                >
+                  {painting ? <LoaderCircle className="spin" /> : <Sparkles />}
+                  {painting ? "Generating…" : "Generate with AI"}
+                </button>
+              )}
+            </div>
+            <input
+              hidden
+              ref={coverInput}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = "";
+                if (f) uploadCustomCover(f);
+              }}
+            />
           </div>
-          <Cover p={p} />
+          <div
+            className={"cover-drop" + (coverDrag ? " over" : "")}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setCoverDrag(true);
+            }}
+            onDragLeave={() => setCoverDrag(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setCoverDrag(false);
+              const f = e.dataTransfer.files?.[0];
+              if (f && !busy) uploadCustomCover(f);
+            }}
+          >
+            <Cover p={p} />
+            <small>Drop a PNG, JPG or WebP here to replace the cover</small>
+          </div>
           {p.images > 0 && (
             <div className="choices">
               {[
@@ -1062,11 +1180,8 @@ type StudioData = {
   notice: string;
   freeAiSetupAvailable: boolean;
   freeAiPausedReason: "high_load" | "unverified_email" | "";
-  freeCoversPaused: boolean;
   freeAiSetups: number;
-  freeAiCovers: number;
   freeAiSetupsRemaining: number;
-  freeCoversRemaining: number;
   freeHostingDays: number;
   freeHostingUntil: number;
 };
@@ -1079,20 +1194,14 @@ function creditSummary(data: StudioData) {
   if (data.freeAiPausedReason) {
     const reason =
       data.freeAiPausedReason === "unverified_email"
-        ? "To use free AI, verify your email and sign in again. You can request a link at sign-in."
-        : "Free hosted AI is temporarily paused.";
+        ? "Verify your email and sign in again to unlock free AI setup."
+        : "Free AI setup is temporarily paused.";
     return (
       reason +
       " You can still import and publish with Vault’s built-in layout or use your own Gemini key."
     );
   }
-  if (data.freeCoversPaused && data.freeAiSetupAvailable)
-    return (
-      data.freeAiSetupsRemaining +
-      " free AI interface setups left. Free AI covers are temporarily paused."
-    );
-  const covers = data.freeAiCovers;
-  return `${data.freeAiSetupsRemaining}/${data.freeAiSetups} free AI interface setups left. ${data.freeCoversRemaining}/${covers} free AI ${covers === 1 ? "cover" : "covers"} left.`;
+  return `${data.freeAiSetupsRemaining}/${data.freeAiSetups} free AI setups left (UI & cover).`;
 }
 
 function Profile({ data, reload }: { data: StudioData; reload: Reload }) {

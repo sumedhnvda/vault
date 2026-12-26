@@ -240,7 +240,6 @@ class PlatformGuard:
     defaults = dict.fromkeys(flags, False) | {
         "notice": "",
         "globalFreeAiSetupsUsed": 0,
-        "globalFreeCoversUsed": 0,
     }
 
     def __init__(self, *, db=None, client=None):
@@ -310,7 +309,7 @@ class PlatformGuard:
             }
             state = self._read(tx) | cleaned
             if state.pop("resetGlobalAiCounters", False):
-                state.update(globalFreeAiSetupsUsed=0, globalFreeCoversUsed=0)
+                state.update(globalFreeAiSetupsUsed=0)
             self._write(tx, state)
             return state
 
@@ -343,28 +342,22 @@ class PlatformGuard:
                 "paused while we scale capacity — please check back shortly."
             )
 
-    def reserve(self, tx, want_cover):
+    def reserve(self, tx):
         state = self._read(tx)
         caps = global_caps()
         if (
             state["pauseFreeAi"]
             or state["globalFreeAiSetupsUsed"] >= caps["globalFreeAiSetupsCap"]
         ):
-            return None
+            return False
         state["globalFreeAiSetupsUsed"] += 1
-        cover = (
-            want_cover and state["globalFreeCoversUsed"] < caps["globalFreeCoversCap"]
-        )
-        if cover:
-            state["globalFreeCoversUsed"] += 1
         self._write(tx, state)
-        return True, cover
+        return True
 
 
 def global_caps():
     return {
         "globalFreeAiSetupsCap": free_limit("AI_SETUPS", 500, global_limit=True),
-        "globalFreeCoversCap": free_limit("AI_COVERS", 100, global_limit=True),
     }
 
 
@@ -384,9 +377,7 @@ class Users:
             raise NotFound()
         return user
 
-    def claim_free_ai(
-        self, uid, max_setups, max_covers, want_cover=True
-    ) -> tuple[bool, bool]:
+    def claim_free_ai(self, uid, max_setups) -> bool:
         def claim(user, tx):
             if (
                 user["plan"] != "free"
@@ -394,36 +385,32 @@ class Users:
                 or user["freeAiSetupsUsed"] >= max_setups
             ):
                 return None
-            reservation = self.guard.reserve(
-                tx, want_cover and user["freeCoversUsed"] < max_covers
-            )
-            if reservation:
-                user["freeAiSetupsUsed"] += 1
-                if reservation[1]:
-                    user["freeCoversUsed"] += 1
-            return reservation
+            if not self.guard.reserve(tx):
+                return None
+            user["freeAiSetupsUsed"] += 1
+            return True
 
         # Avoid making local workers compete to upgrade the same Firestore
         # document lock. The transaction still arbitrates across instances.
         # A draft is already saved, so skip paid work if storage is overloaded.
         lock = self.guard.claim_lock
         if lock and not lock.acquire(timeout=1):
-            return False, False
+            return False
         try:
             result = self._update(uid, claim)
         except GUARD_STORAGE_ERRORS:
-            return False, False
+            return False
         except ValueError as error:
             # Firestore wraps Aborted when its transaction retries run out.
             if not isinstance(error.__cause__, Aborted):
                 raise
-            return False, False
+            return False
         finally:
             if lock:
                 lock.release()
         if result:
             self.guard.invalidate()
-        return result or (False, False)
+        return bool(result)
 
     def admin_update(self, uid, changes):
         validate_admin_changes(uid, changes)

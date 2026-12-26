@@ -30,7 +30,6 @@ type Member = User & {
   publishedCount: number;
   draftCount: number;
   freeAiSetupsUsed: number;
-  freeCoversUsed: number;
   createdAt: number;
   freeHostingUntil: number;
 };
@@ -62,7 +61,6 @@ type Stats = {
   totalViews: number;
   totalRuns: number;
   totalFreeAiSetupsUsed: number;
-  totalFreeCoversUsed: number;
   dbSizeBytes: number;
   storageSizeBytes: number;
   freeProjectLimit: number;
@@ -141,7 +139,7 @@ function Metrics({ stats: s }: { stats: Stats }) {
         label="AI setups used"
         icon={Sparkles}
         value={s.totalFreeAiSetupsUsed}
-        detail={number(s.totalFreeCoversUsed) + " free covers"}
+        detail="UI & cover setups"
       />
       <Metric
         label="Storage"
@@ -155,15 +153,13 @@ function Metrics({ stats: s }: { stats: Stats }) {
 
 const switches = {
   pauseSignups: "Pause new signups",
-  pauseLiveRuns: "Pause heavy live runs",
-  pauseFreeAi: "Pause free hosted AI",
+  pauseLiveRuns: "Pause live runs (Compute)",
+  pauseFreeAi: "Pause free AI (AI access)",
 } as const;
 type Guard = Record<keyof typeof switches, boolean> & {
   notice: string;
   globalFreeAiSetupsUsed: number;
   globalFreeAiSetupsCap: number;
-  globalFreeCoversUsed: number;
-  globalFreeCoversCap: number;
 };
 
 function TrafficGuard({
@@ -178,25 +174,24 @@ function TrafficGuard({
   const [draft, setDraft] = useState<string>();
   const notice = draft ?? guard.notice;
   useEffect(() => setDraft(undefined), [guard.notice]);
-  const usage = [
-    ["UI setups", guard.globalFreeAiSetupsUsed, guard.globalFreeAiSetupsCap],
-    ["covers", guard.globalFreeCoversUsed, guard.globalFreeCoversCap],
-  ] as const;
   return (
     <section className="panel traffic-guard" aria-labelledby="guard-title">
       <div className="guard-usage">
         <div>
           <h2 id="guard-title">Traffic &amp; Cost Guard</h2>
-          <small>Free hosted AI across all accounts</small>
+          <small>Separate limits for Compute &amp; AI access</small>
         </div>
-        {usage.map(([label, used, cap]) => (
-          <div key={label}>
-            <span>
-              {number(used)} / {number(cap)} {label}
-            </span>
-            <progress aria-label={label} value={used} max={cap || 1} />
-          </div>
-        ))}
+        <div>
+          <span>
+            {number(guard.globalFreeAiSetupsUsed)} /{" "}
+            {number(guard.globalFreeAiSetupsCap)} AI setups
+          </span>
+          <progress
+            aria-label="AI setups"
+            value={guard.globalFreeAiSetupsUsed}
+            max={guard.globalFreeAiSetupsCap || 1}
+          />
+        </div>
       </div>
       <div className="guard-controls">
         {(Object.keys(switches) as (keyof typeof switches)[]).map((key) => (
@@ -297,7 +292,7 @@ function MemberRow({
       <td title={u.publishedCount + " published · " + u.draftCount + " drafts"}>
         {u.projectCount}/{pro ? "∞" : stats.freeProjectLimit}
       </td>
-      <td title={u.freeCoversUsed + " free covers used"}>
+      <td>
         {u.freeAiSetupsUsed}/{stats.freeAiSetups}
       </td>
       <td title={date(u.freeHostingUntil)}>
