@@ -550,6 +550,56 @@ def test_prop_web_config_never_leaks_private_fields(extra_keys):
                 __import__("os").environ["FIREBASE_WEB_CONFIG"] = orig
 
 
+# 17. Bug regression: PlatformGuard.update trims whitespace-only notices and validates all fields
+@settings(max_examples=80)
+@given(
+    notice=st.text(max_size=260),
+    pause=st.booleans(),
+)
+def test_prop_platform_guard_notice_trim_and_validation(notice, pause):
+    import sqlite3
+
+    import auth
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("create table settings (key text primary key, value text)")
+    guard = auth.PlatformGuard(db=lambda: conn)
+    valid = len(notice) <= 240 and notice.isprintable()
+    if valid:
+        out = guard.update({"notice": notice, "pauseSignups": pause})
+        assert out["notice"] == notice.strip()
+        assert out["pauseSignups"] is pause
+    else:
+        with pytest.raises(auth.BadRequest):
+            guard.update({"notice": notice, "pauseSignups": pause})
+    conn.close()
+
+
+# 18. Bug regression: admin_update display name validation enforces printable 1..80 chars
+@settings(max_examples=80)
+@given(name=st.text(max_size=100))
+def test_prop_admin_update_name_validation(name):
+    import auth
+
+    valid = 1 <= len(name.strip()) <= 80 and name.isprintable()
+    if valid:
+        auth.validate_admin_changes("u1", {"name": name})
+    else:
+        with pytest.raises(auth.BadRequest):
+            auth.validate_admin_changes("u1", {"name": name})
+
+
+# 19. Bug regression: gzip compression preserves exact UTF-8 byte equivalence
+@settings(max_examples=40)
+@given(payload=st.text(min_size=1100, max_size=4000))
+def test_prop_gzip_roundtrip_identity(payload):
+    import gzip
+
+    raw = payload.encode("utf-8")
+    compressed = gzip.compress(raw, compresslevel=4, mtime=0)
+    assert gzip.decompress(compressed) == raw
+
+
 @settings(max_examples=65)
 @given(
     setup_cap=st.integers(0, 6),

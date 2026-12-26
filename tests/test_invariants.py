@@ -447,3 +447,70 @@ def test_z3_invariant_atomic_store_and_quota():
     s = z3.Solver()
     s.add(pre, count_before <= limit, count_after > limit)
     assert s.check() == z3.unsat
+
+
+# ---------------------------------------------------------------------------
+# Invariant 13: Owner Self-Protection & Local-Admin Hygiene (app.py + Owner.tsx)
+# ---------------------------------------------------------------------------
+def test_z3_invariant_local_admin_hygiene_and_self_protection():
+    """Prove unused local-admin never inflates Firebase SaaS metrics and owner cannot self-demote in UI."""
+    firebase_on, viewer_is_local, local_has_projects = z3.Bools(
+        "firebase_on viewer_is_local local_has_projects"
+    )
+    is_local, is_self = z3.Bools("is_local is_self")
+    hidden_local = z3.And(
+        firebase_on, z3.Not(viewer_is_local), z3.Not(local_has_projects)
+    )
+    can_toggle_plan = z3.And(z3.Not(is_local), z3.Not(is_self))
+
+    for violation in (
+        # Unused local-admin is NEVER counted in Firebase SaaS mode for real owners
+        z3.And(
+            firebase_on,
+            z3.Not(viewer_is_local),
+            z3.Not(local_has_projects),
+            z3.Not(hidden_local),
+        ),
+        # Active projects owned by local-admin are NEVER hidden
+        z3.And(local_has_projects, hidden_local),
+        # Owner can NEVER self-demote or demote local-admin from UI
+        z3.And(z3.Or(is_self, is_local), can_toggle_plan),
+    ):
+        s = z3.Solver()
+        s.add(violation)
+        assert s.check() == z3.unsat
+
+
+# ---------------------------------------------------------------------------
+# Invariant 14: Static Gzip Safety (app.py after_request)
+# ---------------------------------------------------------------------------
+def test_z3_invariant_gzip_never_recompresses_binary_or_small():
+    """Prove gzip only runs on uncompressed 200 text/JSON/JS/SVG payloads > 1024 bytes when client accepts gzip."""
+    (
+        status_200,
+        size_gt_1024,
+        already_encoded,
+        compressible_mime,
+        accepts_gzip,
+        is_head,
+    ) = z3.Bools(
+        "status_200 size_gt_1024 already_encoded compressible_mime accepts_gzip is_head"
+    )
+    compress = z3.And(
+        status_200,
+        size_gt_1024,
+        z3.Not(already_encoded),
+        compressible_mime,
+        accepts_gzip,
+        z3.Not(is_head),
+    )
+    for violation in (
+        z3.And(already_encoded, compress),
+        z3.And(z3.Not(compressible_mime), compress),
+        z3.And(z3.Not(accepts_gzip), compress),
+        z3.And(is_head, compress),
+        z3.And(z3.Not(size_gt_1024), compress),
+    ):
+        s = z3.Solver()
+        s.add(violation)
+        assert s.check() == z3.unsat

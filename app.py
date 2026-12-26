@@ -84,6 +84,10 @@ _IMG_CACHE: OrderedDict[tuple[str, str, int], tuple[str, bytes]] = OrderedDict()
 _IMG_LOCK = Lock()
 _IMG_MAX = 128
 
+_STATIC_GZIP_CACHE: OrderedDict[str, bytes] = OrderedDict()
+_STATIC_GZIP_LOCK = Lock()
+_STATIC_GZIP_MAX = 32
+
 _CACHE_LOCK = Lock()
 _LIST_CACHE: dict[tuple[str, int], tuple[float, list[dict]]] = {}
 _VAULT_CACHE: OrderedDict[tuple[str, int, str], dict] = OrderedDict()
@@ -440,9 +444,28 @@ def headers(response):
             response.set_etag(etag, weak=True)
         if request.method != "HEAD" and request.accept_encodings["gzip"] > 0:
             response.direct_passthrough = False
-            response.set_data(
-                gzip.compress(response.get_data(), compresslevel=4, mtime=0)
+            is_hashed_asset = bool(
+                re.fullmatch(
+                    r"/assets/[^/]+-[A-Za-z0-9_-]{8,}\.[a-zA-Z0-9]+", request.path
+                )
             )
+            compressed = None
+            if is_hashed_asset:
+                with _STATIC_GZIP_LOCK:
+                    compressed = _STATIC_GZIP_CACHE.get(request.path)
+                    if compressed is not None:
+                        _STATIC_GZIP_CACHE.move_to_end(request.path)
+            if compressed is None:
+                compressed = gzip.compress(
+                    response.get_data(), compresslevel=4, mtime=0
+                )
+                if is_hashed_asset:
+                    with _STATIC_GZIP_LOCK:
+                        _STATIC_GZIP_CACHE[request.path] = compressed
+                        _STATIC_GZIP_CACHE.move_to_end(request.path)
+                        while len(_STATIC_GZIP_CACHE) > _STATIC_GZIP_MAX:
+                            _STATIC_GZIP_CACHE.popitem(last=False)
+            response.set_data(compressed)
             response.headers["Content-Encoding"] = "gzip"
     return response
 
@@ -722,6 +745,15 @@ def overview():
                 "ownerEmail": owner.get("email", ""),
             }
         )
+
+    # In Firebase SaaS mode, hide the unused local-admin fallback account unless it owns projects or is the active session.
+    if (
+        FIREBASE
+        and session.get("uid") != auth.LOCAL["uid"]
+        and auth.LOCAL["uid"] in directory
+        and directory[auth.LOCAL["uid"]]["projectCount"] == 0
+    ):
+        directory.pop(auth.LOCAL["uid"], None)
 
     records = sorted(directory.values(), key=lambda u: u["createdAt"], reverse=True)
     published = sum(p["published"] for p in projects)

@@ -238,17 +238,21 @@ function TrafficGuard({
 
 function MemberRow({
   u,
+  viewerUid,
   stats,
   base,
   busy,
   update,
+  rename,
   filter,
 }: {
   u: Member;
+  viewerUid: string;
   stats: Stats;
   base: string;
   busy: boolean;
   update: (changes: object) => void;
+  rename: () => void;
   filter: () => void;
 }) {
   const pro = u.plan === "pro";
@@ -302,7 +306,7 @@ function MemberRow({
       <td>{date(u.createdAt)}</td>
       <td>
         <div className="row owner-actions">
-          {u.uid !== "local-admin" && (
+          {u.uid !== "local-admin" && u.uid !== viewerUid && (
             <button
               disabled={busy}
               className="btn"
@@ -321,6 +325,9 @@ function MemberRow({
               +90d
             </button>
           )}
+          <button disabled={busy} className="text-button" onClick={rename}>
+            Edit name
+          </button>
           <button className="text-button" onClick={filter}>
             Filter projects
           </button>
@@ -400,6 +407,8 @@ export default function Owner() {
   const [filter, setFilter] = useState("All");
   const [page, setPage] = useState(0);
   const [deleting, confirm] = useState<Entry>();
+  const [renaming, setRenaming] = useState<Member>();
+  const [newName, setNewName] = useState("");
 
   function refresh(action?: () => Promise<unknown>) {
     return load(async () => {
@@ -625,9 +634,14 @@ export default function Owner() {
               <MemberRow
                 key={u.uid}
                 u={u}
+                viewerUid={data.viewerUid}
                 base={base}
                 stats={data.stats}
                 busy={busy}
+                rename={() => {
+                  setRenaming(u);
+                  setNewName(u.name);
+                }}
                 filter={() => switchTab(true, u)}
                 update={(changes) =>
                   refresh(() =>
@@ -696,6 +710,48 @@ export default function Owner() {
           </div>
         )}
       </div>
+      {renaming && (
+        <Modal title="Edit display name" close={() => setRenaming(undefined)}>
+          <form
+            className="account-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const target = renaming;
+              setRenaming(undefined);
+              refresh(() =>
+                api(
+                  "owner/users/" + encodeURIComponent(target.uid),
+                  "PATCH",
+                  { name: newName },
+                  account,
+                ),
+              );
+            }}
+          >
+            <label>
+              Display name for @{renaming.handle}
+              <input
+                required
+                maxLength={80}
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+              />
+            </label>
+            <div className="row end">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setRenaming(undefined)}
+              >
+                Cancel
+              </button>
+              <button className="btn primary" disabled={busy}>
+                Save name
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
       {deleting && (
         <Modal title="Delete project?" close={() => confirm(undefined)}>
           <p>

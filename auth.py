@@ -161,13 +161,21 @@ def validate_admin_changes(uid, changes):
     if (
         not isinstance(changes, dict)
         or not changes
-        or set(changes) - {"plan", "extendHostingDays", "resetAiCredits"}
+        or set(changes) - {"plan", "extendHostingDays", "resetAiCredits", "name"}
     ):
-        raise BadRequest("Choose a plan, hosting extension or AI credit reset.")
+        raise BadRequest("Choose a plan, name, hosting extension or AI credit reset.")
     if "plan" in changes and changes["plan"] not in ("free", "pro"):
         raise BadRequest("Unknown plan.")
     if uid == LOCAL["uid"] and changes.get("plan") == "free":
         raise BadRequest("The local admin must stay on Pro.")
+    if "name" in changes:
+        name = changes["name"]
+        if (
+            not isinstance(name, str)
+            or not 1 <= len(name.strip()) <= 80
+            or not name.isprintable()
+        ):
+            raise BadRequest("Enter a display name of 1–80 characters.")
     days = changes.get("extendHostingDays", 1)
     if type(days) is not int or not 1 <= days <= 365:
         raise BadRequest("Extend hosting by 1–365 days.")
@@ -297,7 +305,10 @@ class PlatformGuard:
                 raise BadRequest("Unknown or invalid guard setting.")
 
         def apply(tx):
-            state = self._read(tx) | changes
+            cleaned = {
+                k: (v.strip() if k == "notice" else v) for k, v in changes.items()
+            }
+            state = self._read(tx) | cleaned
             if state.pop("resetGlobalAiCounters", False):
                 state.update(globalFreeAiSetupsUsed=0, globalFreeCoversUsed=0)
             self._write(tx, state)
@@ -420,6 +431,8 @@ class Users:
         def apply(user, tx):
             if "plan" in changes:
                 user["plan"] = changes["plan"]
+            if "name" in changes:
+                user["name"] = changes["name"].strip()
             if days := changes.get("extendHostingDays"):
                 user["freeHostingUntil"] = (
                     max(time.time(), user["freeHostingUntil"]) + days * 86400
