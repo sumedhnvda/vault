@@ -160,6 +160,8 @@ type Guard = Record<keyof typeof switches, boolean> & {
   notice: string;
   globalFreeAiSetupsUsed: number;
   globalFreeAiSetupsCap: number;
+  globalComputeSecondsUsed: number;
+  globalComputeSecondsCap: number;
 };
 
 function TrafficGuard({
@@ -174,12 +176,26 @@ function TrafficGuard({
   const [draft, setDraft] = useState<string>();
   const notice = draft ?? guard.notice;
   useEffect(() => setDraft(undefined), [guard.notice]);
+  const usedHrs = guard.globalComputeSecondsUsed / 3600;
+  const capHrs = guard.globalComputeSecondsCap / 3600;
+  const formatHrs = (h: number) =>
+    h >= 10 || h === 0 ? h.toFixed(1) : h.toFixed(2);
   return (
     <section className="panel traffic-guard" aria-labelledby="guard-title">
       <div className="guard-usage">
         <div>
           <h2 id="guard-title">Traffic &amp; Cost Guard</h2>
           <small>Separate limits for Compute &amp; AI access</small>
+        </div>
+        <div>
+          <span>
+            {formatHrs(usedHrs)} / {formatHrs(capHrs)} free hrs Compute
+          </span>
+          <progress
+            aria-label="Compute"
+            value={guard.globalComputeSecondsUsed}
+            max={guard.globalComputeSecondsCap || 1}
+          />
         </div>
         <div>
           <span>

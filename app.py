@@ -395,7 +395,7 @@ def guard():
         request.endpoint in ("run_demo", "download_models")
         and request.method == "POST"
         and session.get("is_owner") is not True
-        and traffic_state()["pauseLiveRuns"]
+        and live_runs_paused(traffic_state())
     ):
         raise auth.HighLoad(
             "Our demo runner is under high load right now. You can still browse projects, "
@@ -526,9 +526,19 @@ def traffic_state():
         )
 
 
+def live_runs_paused(state):
+    cap = state["globalComputeSecondsCap"]
+    return bool(
+        state["pauseLiveRuns"] or (cap > 0 and state["globalComputeSecondsUsed"] >= cap)
+    )
+
+
 def active_notice(state):
     return (
-        state["notice"] if any(state[key] for key in auth.PlatformGuard.flags) else ""
+        state["notice"]
+        if any(state[key] for key in auth.PlatformGuard.flags)
+        or live_runs_paused(state)
+        else ""
     )
 
 
@@ -536,7 +546,8 @@ def public_traffic():
     state = traffic_state()
     return {
         "notice": active_notice(state),
-        "pauseLiveRuns": state["pauseLiveRuns"] and session.get("is_owner") is not True,
+        "pauseLiveRuns": live_runs_paused(state)
+        and session.get("is_owner") is not True,
     }
 
 
@@ -1079,7 +1090,7 @@ def upload():
                     demo.available()
                     and (
                         session.get("is_owner") is True
-                        or not traffic_state()["pauseLiveRuns"]
+                        or not live_runs_paused(traffic_state())
                     )
                     and not spec.get("media")
                     and not spec.get("missingModels")
@@ -1444,6 +1455,7 @@ def run_demo(pid):
                 (pid, *[int(x) for x in needed_idxs]),
             )
         }
+    started = time.monotonic()
     items = demo.run(
         files,
         spec,
@@ -1453,6 +1465,9 @@ def run_demo(pid):
         asset_dir=STORAGE / "assets" / pid,
         model_dir=models.project_model_dir(STORAGE, pid),
     )
+    elapsed = time.monotonic() - started
+    if elapsed >= 0.05:
+        users.guard.record_compute(elapsed)
     _record_stat("runs", pid)
     return {"items": items}
 

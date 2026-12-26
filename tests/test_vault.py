@@ -1739,3 +1739,26 @@ def test_failed_user_debit_rolls_back_global_claim(firebase):
         state = server.users.guard.get()
         assert state["globalFreeAiSetupsUsed"] == 0
         assert server.users.get("rollback")["freeAiSetupsUsed"] == 0
+
+
+def test_global_compute_budget_auto_pauses_and_resets(client, firebase, monkeypatch):
+    import app as server
+
+    monkeypatch.setenv("VAULT_GLOBAL_COMPUTE_SECONDS", "10")
+    creator = firebase("runner")
+    visitor = app.test_client()
+    path = "/api/projects/" + upload(creator, "demo.py", b"print(1)").json["id"]
+    creator.patch(path, headers=headers, json={"published": True})
+    monkeypatch.setattr(server.demo, "run", lambda *a, **kw: [{"text": "1"}])
+    assert visitor.post(path + "/run", headers=headers).status_code == 200
+    with app.app_context():
+        server.users.guard.record_compute(10.5)
+    ov = client.get("/api/owner/overview").json["guard"]
+    assert (
+        ov["globalComputeSecondsUsed"] >= 10.5 and ov["globalComputeSecondsCap"] == 10
+    )
+    assert visitor.post(path + "/run", headers=headers).status_code == 503
+    assert client.post(path + "/run", headers=headers).status_code == 200
+    rst = set_guard(client, resetComputeCounter=True)
+    assert rst["globalComputeSecondsUsed"] == 0.0
+    assert visitor.post(path + "/run", headers=headers).status_code == 200

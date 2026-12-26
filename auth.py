@@ -240,6 +240,7 @@ class PlatformGuard:
     defaults = dict.fromkeys(flags, False) | {
         "notice": "",
         "globalFreeAiSetupsUsed": 0,
+        "globalComputeSecondsUsed": 0.0,
     }
 
     def __init__(self, *, db=None, client=None):
@@ -298,7 +299,7 @@ class PlatformGuard:
                         "Enter a banner of up to 240 printable characters."
                     )
             elif (
-                key not in (*self.flags, "resetGlobalAiCounters")
+                key not in (*self.flags, "resetGlobalAiCounters", "resetComputeCounter")
                 or type(value) is not bool
             ):
                 raise BadRequest("Unknown or invalid guard setting.")
@@ -310,6 +311,8 @@ class PlatformGuard:
             state = self._read(tx) | cleaned
             if state.pop("resetGlobalAiCounters", False):
                 state.update(globalFreeAiSetupsUsed=0)
+            if state.pop("resetComputeCounter", False):
+                state.update(globalComputeSecondsUsed=0.0)
             self._write(tx, state)
             return state
 
@@ -354,10 +357,41 @@ class PlatformGuard:
         self._write(tx, state)
         return True
 
+    def record_compute(self, seconds: float):
+        if seconds <= 0:
+            return
+        added = round(min(float(seconds), 60.0), 3)
+
+        def apply(tx):
+            state = self._read(tx)
+            state["globalComputeSecondsUsed"] = round(
+                float(state.get("globalComputeSecondsUsed", 0.0)) + added, 3
+            )
+            self._write(tx, state)
+            return state
+
+        try:
+            if self.doc is not None:
+                from google.cloud import firestore
+
+                firestore.transactional(apply)(self.client.transaction())
+            else:
+                with self.db() as conn:
+                    conn.execute("begin immediate")
+                    apply(conn)
+            self.invalidate()
+        except GUARD_STORAGE_ERRORS:
+            pass
+
 
 def global_caps():
+    try:
+        compute_cap = max(0, int(os.getenv("VAULT_GLOBAL_COMPUTE_SECONDS", "180000")))
+    except ValueError:
+        compute_cap = 180000
     return {
         "globalFreeAiSetupsCap": free_limit("AI_SETUPS", 500, global_limit=True),
+        "globalComputeSecondsCap": compute_cap,
     }
 
 

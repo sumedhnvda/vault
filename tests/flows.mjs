@@ -467,6 +467,8 @@ try {
   assert.deepEqual(await goal("Projects"), [5, 3000]);
   assert.equal(await page.locator(".metric").count(), 6);
   await role("heading", "Traffic & Cost Guard").waitFor();
+  const [compUsed, compCap] = await goal("Compute");
+  assert.ok(compUsed >= 0 && compCap === 180000);
   assert.deepEqual(await goal("AI setups"), [0, 500]);
   const notice = "Thanks for your patience while we add capacity.";
   await page.getByLabel("Banner message").fill(notice);
