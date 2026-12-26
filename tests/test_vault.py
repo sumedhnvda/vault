@@ -614,7 +614,12 @@ def test_identity_config_and_owner(client, firebase, monkeypatch, tmp_path):
     )
     config = public.get("/api/config").json
     assert config["googleAuth"] and config["emailAuth"] and config["adminKeyLogin"]
-    assert config["freeProjectLimit"] == 1 and not config.get("githubAuth")
+    assert config["freeProjectLimit"] == 3 and not config.get("githubAuth")
+    assert (
+        config["freeHostingDays"],
+        config["freeAiSetups"],
+        config["freeAiCovers"],
+    ) == (90, 3, 1)
     local = client.get("/api/me").json
     assert local["projectLimit"] is None and local["user"]["uid"] == "local-admin"
     assert local["user"]["handle"] == "admin-vault"
@@ -721,6 +726,8 @@ def test_tenant_boundaries_and_limit(client, firebase):
         assert other.get(path + endpoint).status_code == 404
     for endpoint in ("/run", "/models/download"):
         assert other.post(path + endpoint, headers=headers).status_code == 404
+    for _ in range(2):
+        assert upload(owner, "extra.py", b"print(2)").status_code == 201
     for published in (False, True):
         assert (
             owner.patch(
@@ -741,7 +748,7 @@ def test_tenant_boundaries_and_limit(client, firebase):
         blocked = upload(owner, "another.py", b"print(1)")
         assert blocked.status_code == 402
         assert blocked.json == {
-            "error": "Free plan includes 1 project. Upgrade to Pro for unlimited projects.",
+            "error": "Free includes 3 projects and 3 months of free hosting. Upgrade to Pro for unlimited projects.",
             "code": "PLAN_LIMIT",
         }
     assert upload(other, "different.py", b"print(3)").status_code == 201
@@ -766,6 +773,9 @@ def test_concurrent_free_import(firebase, monkeypatch):
 
     import app as server
 
+    creator = firebase("racer")
+    for _ in range(2):
+        assert upload(creator, "demo.py", b"print(1)").status_code == 201
     gate = Barrier(2)
     original = server.analyze_bundle
 
@@ -811,10 +821,10 @@ def test_byok_request_scope_and_no_leaks(client, firebase, monkeypatch, caplog):
             c.post("/api/import", headers={**headers, "X-Gemini-Key": bad}).status_code
             == 400
         )
-    # First project setup gets 1 free hosted AI setup using server_key
+    # Failed requests also consume one hosted attempt.
     path = "/api/projects/" + upload(c, "test.py", b"print(3)").json["id"]
     assert calls == [server_key]
-    assert c.get("/api/me").json["freeAiSetupAvailable"] is False
+    assert c.get("/api/me").json["freeAiSetupsRemaining"] == 2
     # Subsequent AI edits (/design, /cover) require BYOK key (never use server_key)
     custom = {**headers, "X-Gemini-Key": own_key}
     for endpoint in ("/design", "/cover"):
@@ -824,20 +834,18 @@ def test_byok_request_scope_and_no_leaks(client, firebase, monkeypatch, caplog):
             as_text=True
         )
     assert calls == [server_key, own_key, own_key]
-    # Deleting project and re-importing WITHOUT BYOK does NOT grant another free hosted setup
-    c.delete(path, headers=headers)
-    assert c.get("/api/me").json["freeAiSetupAvailable"] is False
-    second_no_key = upload(c, "again.py", b"print(4)")
-    assert second_no_key.status_code == 201
-    assert calls == [server_key, own_key, own_key]
-    c.delete("/api/projects/" + second_no_key.json["id"], headers=headers)
+    for remaining in (2, 1, 0):
+        assert c.delete(path, headers=headers).status_code == 200
+        assert c.get("/api/me").json["freeAiSetupsRemaining"] == remaining
+        path = "/api/projects/" + upload(c, "again.py", b"print(4)").json["id"]
+    assert calls == [server_key, own_key, own_key, server_key, server_key]
     # Re-importing WITH BYOK uses own_key and never leaks it
     result = c.post(
         "/api/import",
         headers=custom,
         data={"files": (io.BytesIO(b"print(3)"), "demo.py")},
     )
-    assert calls == [server_key, own_key, own_key, own_key]
+    assert calls == [server_key, own_key, own_key, server_key, server_key, own_key]
     assert own_key not in c.get("/api/projects/" + result.json["id"]).get_data(
         as_text=True
     )
@@ -846,7 +854,7 @@ def test_byok_request_scope_and_no_leaks(client, firebase, monkeypatch, caplog):
     with app.app_context():
         assert own_key not in "\n".join(db().iterdump())
     assert own_key not in caplog.text
-    # Re-login does NOT reset freeSetupUsed
+    # Re-login preserves exhausted credits
     relogged = firebase("free")
     assert relogged.get("/api/me").json["freeAiSetupAvailable"] is False
     # Pro/admin still uses server_key
@@ -868,6 +876,7 @@ def test_legacy_owner_migration(tmp_path, monkeypatch):
         assert db().execute("select owner_uid from projects").fetchone() == (
             "local-admin",
         )
+        assert db().execute("select views,runs from projects").fetchone() == (0, 0)
         assert "idx_projects_owner" in {
             r[1] for r in db().execute("pragma index_list(projects)")
         }
@@ -944,8 +953,9 @@ def test_form_endpoint_respects_known_models(client):
     assert "missingModels" not in client.get(path + "/form").json
 
 
-def test_firestore_users_ttl_cache_invalidation():
+def test_firestore_users_ttl_cache_invalidation(monkeypatch):
     import auth
+    from google.cloud import firestore
 
     class FakeSnap:
         def __init__(self, doc_id, data):
@@ -973,12 +983,16 @@ def test_firestore_users_ttl_cache_invalidation():
             self._data = data
             self._counter = counter
 
+        def stream(self):
+            reads["streams"] = reads.get("streams", 0) + 1
+            return [FakeSnap(uid, user) for uid, user in self._data.items()]
+
         def document(self, key):
             class Doc:
                 def __init__(self, k):
                     self.id = k
 
-                def get(self_doc):
+                def get(self_doc, transaction=None):
                     reads[counter] += 1
                     return FakeSnap(self_doc.id, data.get(self_doc.id))
 
@@ -987,7 +1001,14 @@ def test_firestore_users_ttl_cache_invalidation():
             return Doc(key)
 
     class FakeClient:
+        def transaction(self):
+            return self
+
+        def set(self, doc, value):
+            users_db[doc.id] = dict(value)
+
         def get_all(self, docs):
+            assert len(docs) <= 100
             reads["users"] += 1
             return [FakeSnap(d.id, users_db.get(d.id)) for d in docs]
 
@@ -1009,3 +1030,342 @@ def test_firestore_users_ttl_cache_invalidation():
     with pytest.raises(auth.NotFound):
         store.by_handle("alice")
     assert store.by_handle("alice-ml")["uid"] == "u1"
+
+    # Simulate committed transactions and verify both profile and directory invalidation.
+    monkeypatch.setattr(firestore, "transactional", lambda fn: fn)
+    updated.update(plan="free", freeSetupUsed=True)
+    users_db.update(
+        {f"p{i}": dict(updated, uid=f"p{i}", handle=f"user-{i}") for i in range(1001)}
+    )
+    before = reads["users"]
+    assert len(store.many(users_db)) == 1002
+    assert reads["users"] == before + 11
+    records = store.list_all()
+    records[0]["plan"] = "pro"
+    assert store.list_all()[0]["plan"] == "free"
+    assert reads["streams"] == 1
+    assert store.claim_free_ai("u1", 3, 1) == (True, False)
+    assert store.list_all()[0]["freeAiSetupsUsed"] == 2 and reads["streams"] == 2
+    assert store.get("u1")["freeCoversUsed"] == 1
+    store.admin_update("u1", {"plan": "pro", "resetAiCredits": True})
+    assert store.list_all()[0]["freeAiSetupsUsed"] == 0 and reads["streams"] == 3
+    assert store.get("u1")["plan"] == "pro"
+    assert store.claim_free_ai("u1", 3, 1) == (False, False)
+    now = auth.time.monotonic()
+    monkeypatch.setattr(auth.time, "monotonic", lambda: now + 31)
+    assert len(store.list_all()) == 1002 and reads["streams"] == 4
+
+
+def test_owner_console_and_moderation(client, firebase, monkeypatch):
+    import app as server
+
+    visitor = app.test_client()
+    creator = firebase("member")
+    owner = firebase("platform", "owner@example.org")
+    overview = "/api/owner/overview"
+    member = "/api/owner/users/member"
+    for browser, status in ((visitor, 401), (creator, 403)):
+        assert browser.get(overview).status_code == status
+        assert (
+            browser.patch(member, headers=headers, json={"plan": "pro"}).status_code
+            == status
+        )
+        assert browser.get(overview).headers["Cache-Control"] == "no-store"
+    assert client.get(overview).status_code == 200
+    assert owner.patch(member, json={"plan": "pro"}).status_code == 403
+    for invalid in (
+        [],
+        {},
+        {"plan": "owner"},
+        {"plan": []},
+        {"isOwner": True},
+        {"extendHostingDays": 0},
+        {"extendHostingDays": 366},
+        {"extendHostingDays": True},
+        {"extendHostingDays": 1.5},
+        {"resetAiCredits": 1},
+    ):
+        assert owner.patch(member, headers=headers, json=invalid).status_code == 400
+    assert (
+        owner.patch(
+            "/api/owner/users/local-admin", headers=headers, json={"plan": "free"}
+        ).status_code
+        == 400
+    )
+    assert (
+        owner.patch(
+            "/api/owner/users/unknown", headers=headers, json={"plan": "free"}
+        ).status_code
+        == 404
+    )
+    info = creator.get("/api/projects?mine=1").json
+    assert not info["isOwner"] and info["projectLimit"] == 3
+    assert info["freeHostingUntil"] == info["user"]["createdAt"] + 90 * 86400
+    assert owner.get("/api/me").json["isOwner"] is True
+    path = "/api/projects/" + upload(creator, "hello.py", b"print(123)").json["id"]
+    other = "/api/projects/" + upload(client, "other.py", b"print(1)").json["id"]
+    assert visitor.get(path).status_code == 404
+    assert owner.get(path).json["canEdit"]
+    assert (
+        owner.patch(path, headers=headers, json={"published": True}).status_code == 200
+    )
+    assert creator.get(path).status_code == 200
+    generation = server._db_sig()
+    assert visitor.head(path).status_code == 200
+    assert visitor.get(path).status_code == 200
+    monkeypatch.setattr(server.demo, "run", lambda *args, **kwargs: [{"text": "123"}])
+    assert (
+        visitor.post(
+            path + "/run", headers=headers, data={"values": "invalid"}
+        ).status_code
+        == 400
+    )
+    assert visitor.post(path + "/run", headers=headers).status_code == 200
+    assert generation == server._db_sig()
+    with app.app_context():
+        assert server.users.claim_free_ai("member", 3, 1) == (True, True)
+    result = owner.get(overview)
+    assert result.headers["Cache-Control"] == "no-store"
+    data = result.json
+    stats = data["stats"]
+    assert stats["userGoal"] == 1000 and stats["projectGoal"] == 3000
+    assert (
+        stats["totalUsers"] == 3 and stats["freeUsers"] == 1 and stats["proUsers"] == 2
+    )
+    assert (
+        stats["totalProjects"] == 2
+        and stats["draftProjects"] == stats["publishedProjects"] == 1
+    )
+    assert stats["dbSizeBytes"] > 0 and stats["storageSizeBytes"] >= 0
+    assert stats["totalViews"] == stats["totalRuns"] == 1
+    assert stats["totalFreeAiSetupsUsed"] == stats["totalFreeCoversUsed"] == 1
+    assert data["users"][0]["uid"] == "platform"
+    user = next(u for u in data["users"] if u["uid"] == "member")
+    assert (
+        user["totalRuns"]
+        == user["totalViews"]
+        == user["publishedCount"]
+        == user["projectCount"]
+        == 1
+    )
+    project = data["projects"][1]
+    assert (
+        project["ownerEmail"] == "member@example.org"
+        and project["views"] == project["runs"] == 1
+    )
+    assert not {"files", "design", "models"} & project.keys()
+    assert (
+        owner.patch(
+            member,
+            headers=headers,
+            json={"plan": "pro", "extendHostingDays": 90, "resetAiCredits": True},
+        ).status_code
+        == 200
+    )
+    for browser in (creator, firebase("member")):
+        updated = browser.get("/api/me").json
+        assert updated["projectLimit"] is None and updated["isOwner"] is False
+        assert updated["freeHostingUntil"] == info["freeHostingUntil"] + 90 * 86400
+        assert (
+            updated["freeAiSetupsRemaining"] == 3
+            and updated["freeCoversRemaining"] == 1
+        )
+        assert browser.get(overview).status_code == 403
+        assert browser.get(other).status_code == 404
+        assert browser.delete(other, headers=headers).status_code == 403
+    assert (
+        owner.patch(member, headers=headers, json={"plan": "free"}).status_code == 200
+    )
+    assert creator.get("/api/me").json["projectLimit"] == 3
+    assert (
+        owner.patch(path, headers=headers, json={"published": False}).status_code == 200
+    )
+    assert visitor.get(path).status_code == 404
+    assert owner.delete(path, headers=headers).status_code == 200
+    assert creator.get(path).status_code == 404
+
+
+def test_concurrent_ai_claims_and_migration(firebase):
+    from concurrent.futures import ThreadPoolExecutor
+    import app as server
+    import auth
+
+    creator = firebase("concurrent")
+
+    def claim(_):
+        with app.app_context():
+            return server.users.claim_free_ai("concurrent", 3, 1)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(claim, range(16)))
+    assert results.count((True, True)) == 1
+    assert results.count((True, False)) == 2
+    assert results.count((False, False)) == 13
+    for browser in (creator, firebase("concurrent")):
+        info = browser.get("/api/me").json
+        assert info["freeAiSetupsRemaining"] == info["freeCoversRemaining"] == 0
+    with app.app_context():
+        legacy = {
+            "uid": "legacy",
+            "handle": "old",
+            "plan": "free",
+            "name": "Old",
+            "email": "",
+            "photo": "",
+            "freeSetupUsed": True,
+            "freeAiSetupsUsed": 2,
+        }
+        with db():
+            db().execute(
+                "insert into users values(?,?)", ("legacy", json.dumps(legacy))
+            )
+        store = auth.SQLiteUsers(db)
+        record = store.get("legacy")
+        assert record["freeAiSetupsUsed"] == 2 and record["freeCoversUsed"] == 1
+        assert store.claim_free_ai("legacy", 3, 1) == (True, False)
+        store.admin_update("legacy", {"resetAiCredits": True})
+        assert store.get("legacy")["freeCoversUsed"] == 0
+        assert store.claim_free_ai("legacy", 3, 1, False) == (True, False)
+        assert store.claim_free_ai("legacy", 3, 1) == (True, True)
+
+
+def test_hosted_import_caps_and_byok(firebase, monkeypatch):
+    import app as server
+
+    creator = firebase("designer")
+    server_key = "hosted"
+    personal = "personal" * 4
+    monkeypatch.setenv("GEMINI_API_KEY", server_key)
+    monkeypatch.setattr(server.demo, "available", lambda: False)
+    setups, covers = [], []
+
+    def design(token, files, meta, spec):
+        setups.append(token)
+        return {
+            "entry": spec["entry"],
+            "layout": {},
+            "suggested": {"coverPrompt": "cover", "title": "Demo"},
+        }
+
+    def cover(token, prompt, photo):
+        covers.append(token)
+        result = io.BytesIO()
+        Image.new("RGB", (32, 32)).save(result, "PNG")
+        return result.getvalue()
+
+    monkeypatch.setattr(server.designer, "generate", design)
+    monkeypatch.setattr(server.designer, "generate_image", cover)
+    for i in range(3):
+        path = "/api/projects/" + upload(creator, "test.py", b"print(1)").json["id"]
+        detail = creator.get(path).json
+        assert detail["title"] == "Demo" and "design" in detail
+        assert detail["cover"] == ("0" if not i else "")
+        assert creator.get("/api/me").json["freeAiSetupsRemaining"] == 2 - i
+    assert setups == [server_key] * 3 and covers == [server_key]
+    assert creator.delete(path, headers=headers).status_code == 200
+    creator = firebase("designer")
+    result = creator.post(
+        "/api/import",
+        headers={**headers, "X-Gemini-Key": personal},
+        data={"files": (io.BytesIO(b"print(2)"), "test.py")},
+    )
+    assert result.status_code == 201 and covers[-1] == setups[-1] == personal
+    assert creator.get("/api/me").json["freeCoversRemaining"] == 0
+
+
+def test_free_plan_overrides(firebase, monkeypatch):
+    for name, value in (
+        ("PROJECT_LIMIT", 1),
+        ("AI_SETUPS", 0),
+        ("AI_COVERS", 0),
+        ("HOSTING_DAYS", 14),
+    ):
+        monkeypatch.setenv("VAULT_FREE_" + name, str(value))
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture")
+    creator = firebase("overrides")
+    me = creator.get("/api/me").json
+    assert me["freeHostingUntil"] == me["user"]["createdAt"] + 14 * 86400
+    assert not me["freeAiSetupAvailable"] and me["freeCoversRemaining"] == 0
+    assert upload(creator, "a.py", b"print(1)").status_code == 201
+    blocked = upload(creator, "b.py", b"print(2)")
+    assert blocked.status_code == 402 and "14 days" in blocked.json["error"]
+
+
+def test_hosting_expiry_and_extension_with_warm_caches(client, firebase, monkeypatch):
+    from types import SimpleNamespace
+    import app as server
+
+    creator = firebase("window")
+    visitor = app.test_client()
+    photo = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(photo, "PNG")
+    photo.seek(0)
+    result = creator.post(
+        "/api/import",
+        headers=headers,
+        data={"files": [(io.BytesIO(b"print(1)"), "main.py"), (photo, "cover.png")]},
+    )
+    path = "/api/projects/" + result.json["id"]
+    creator.patch(path, headers=headers, json={"published": True})
+    until = creator.get("/api/me").json["freeHostingUntil"]
+
+    def check(visible):
+        for route in ("/api/projects", "/api/vaults/window"):
+            assert bool(visitor.get(route).json["projects"]) == visible
+        for route in (path, path + "/images/0"):
+            assert visitor.get(route).status_code == (200 if visible else 404)
+
+    check(True)
+    monkeypatch.setattr(
+        server,
+        "time",
+        SimpleNamespace(time=lambda: until, monotonic=server.time.monotonic),
+    )
+    check(False)
+    for suffix in ("/run", "/models/download"):
+        assert visitor.post(path + suffix, headers=headers).status_code == 404
+    assert creator.get(path).json["canEdit"]
+    assert len(creator.get("/api/projects?mine=1").json["projects"]) == 1
+    assert (
+        client.patch(
+            "/api/owner/users/window", headers=headers, json={"extendHostingDays": 1}
+        ).status_code
+        == 200
+    )
+    check(True)
+
+
+def test_sample_and_cover_share_one_image_attempt(firebase, monkeypatch):
+    import app as server
+
+    creator = firebase("photos")
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture")
+    monkeypatch.setattr(
+        server.demo, "form_for", lambda *a, **k: {"media": "image", "entry": "image.py"}
+    )
+    monkeypatch.setattr(
+        server.designer,
+        "generate",
+        lambda *a: {
+            "suggested": {"samplePhotoPrompt": "sample", "coverPrompt": "cover"},
+            "entry": "image.py",
+        },
+    )
+    attempts = []
+
+    def fail(token, prompt, photo):
+        attempts.append(prompt)
+        raise ImportProblem("No image")
+
+    monkeypatch.setattr(server.designer, "generate_image", fail)
+    result = creator.post(
+        "/api/import",
+        headers=headers,
+        data={"files": (io.BytesIO(b"print(0)"), "image.py"), "design": "no"},
+    )
+    assert result.status_code == 201
+    assert creator.get("/api/me").json["freeAiSetupsRemaining"] == 3
+    for _ in range(2):
+        assert upload(creator, "image.py", b"print(0)").status_code == 201
+    assert attempts == ["sample"]
+    assert creator.get("/api/me").json["freeCoversRemaining"] == 0

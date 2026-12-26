@@ -1804,3 +1804,213 @@ pre {
     display: none;
   }
 }
+
+/* Platform Admin */
+.owner-console {
+  font-variant-numeric: tabular-nums;
+}
+.owner-heading,
+.owner-tools,
+.owner-pages {
+  flex-wrap: wrap;
+}
+.owner-heading {
+  margin-bottom: 24px;
+}
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 14px;
+}
+.metric {
+  grid-column: span 2;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.metric h2 {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--gray);
+  letter-spacing: normal;
+  gap: 7px;
+}
+.metric h2 svg {
+  color: var(--brand);
+  width: 16px;
+}
+.metric strong {
+  font-size: clamp(21px, 1.9vw, 27px);
+  letter-spacing: -0.045em;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+.metric small {
+  text-wrap: balance;
+  font-size: 12px;
+}
+.metric progress {
+  appearance: none;
+  width: 100%;
+  height: 5px;
+  border: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--soft);
+  accent-color: var(--brand);
+}
+.metric progress::-webkit-progress-bar {
+  background: var(--soft);
+}
+.metric progress::-webkit-progress-value {
+  background: var(--brand);
+}
+.owner-tabs {
+  margin-top: 24px;
+  gap: 24px;
+  border-bottom: 1px solid var(--border);
+}
+.owner-tabs button {
+  padding: 14px 0;
+  color: var(--gray);
+  font-size: 15px;
+  font-weight: 580;
+  border-bottom: 2px solid transparent;
+}
+.owner-tabs button[aria-pressed="true"] {
+  color: var(--brand);
+  border-color: var(--brand);
+}
+.owner-tools {
+  margin: 20px 0;
+}
+.owner-tools .search {
+  height: 40px;
+  max-width: 100%;
+}
+.owner-filter {
+  margin-bottom: 14px;
+  color: var(--brand);
+}
+.owner-table {
+  padding: 0;
+  overflow: auto;
+  max-width: 100%;
+}
+.owner-table table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.owner-table th,
+.owner-table td {
+  padding: 16px 13px;
+}
+.owner-table th {
+  color: var(--gray);
+  background: var(--soft);
+  font-weight: 560;
+  font-size: 12px;
+}
+.owner-table td {
+  border-top: 1px solid var(--line);
+}
+.owner-table tbody tr:hover {
+  background: var(--bg);
+}
+.owner-table .avatar {
+  width: 36px;
+  height: 36px;
+  font-size: 16px;
+}
+.owner-table strong {
+  font-weight: 600;
+  font-size: 14px;
+}
+.owner-person,
+.owner-title {
+  display: block;
+  white-space: normal;
+  min-width: 135px;
+  max-width: 230px;
+  overflow-wrap: anywhere;
+}
+.owner-person small {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+}
+.owner-url {
+  display: flex;
+  align-items: center;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--gray);
+}
+.owner-url:hover {
+  text-decoration: underline;
+}
+.owner-url svg.lucide {
+  width: 13px;
+  height: 13px;
+}
+.owner-table .muted {
+  color: var(--gray);
+  background: var(--soft);
+}
+.owner-actions .btn {
+  padding: 0 10px;
+  min-height: 32px;
+  font-size: 12px;
+}
+.owner-actions .danger {
+  color: var(--danger);
+}
+.owner-pages {
+  margin-top: 16px;
+}
+@media (max-width: 1200px) {
+  .metric {
+    grid-column: span 3;
+  }
+  .metric.goal {
+    grid-column: span 6;
+  }
+}
+@media (max-width: 780px) {
+  .metrics {
+    gap: 10px;
+  }
+  .metric {
+    grid-column: span 6;
+    padding: 14px;
+  }
+  .owner-tools .filters {
+    flex-wrap: wrap;
+  }
+  .owner-heading h1 {
+    font-size: 26px;
+  }
+  .owner-heading .btn {
+    padding: 0 9px;
+  }
+}
+@media (max-width: 450px) {
+  .metric,
+  .metric.goal {
+    padding: 12px;
+  }
+  .metric.goal {
+    grid-column: span 12;
+  }
+  .metric h2 {
+    font-size: 12px;
+    gap: 4px;
+  }
+  .metric h2 svg.lucide {
+    width: 14px;
+  }
+}

@@ -30,6 +30,7 @@ import {
   Avatar,
   CreatorLink,
 } from "./common";
+const Owner = lazy(() => import("./Owner"));
 const Admin = lazy(() => import("./Admin"));
 const loadReader = () => import("./Reader");
 const Reader = lazy(loadReader);
@@ -85,17 +86,18 @@ function App() {
   const [search, query] = useState("");
   const [sort, order] = useState("Newest first");
   const input = useRef<HTMLInputElement>(null);
+  const owner = path === "/owner" || path === "/owner/";
   const studio = path === "/admin" || path === "/studio";
   const handle = path.match(/^\/@([^/]+)\/?$/)?.[1];
   const id = path.match(/^\/project\/([\w-]+)$/)?.[1];
   const studioLink = !!data?.signedIn;
-  const explore = !studio && !handle && !id;
+  const explore = !owner && !studio && !handle && !id;
   const [attempt, retry] = useState(0);
   useEffect(() => {
     let current = true;
     err("");
     setData(undefined);
-    if (studio || id) return;
+    if (owner || studio || id) return;
     api(handle ? "vaults/" + encodeURIComponent(handle) : "projects")
       .then((value) => {
         if (current) setData({ ...value, route: path });
@@ -156,7 +158,13 @@ function App() {
   useEffect(() => {
     if (!id)
       document.title =
-        (studio ? "Studio" : handle ? "@" + handle : "Explore") + " · Vault";
+        (owner
+          ? "Platform Admin"
+          : studio
+            ? "Studio"
+            : handle
+              ? "@" + handle
+              : "Explore") + " · Vault";
   }, [path]);
   const all = (data?.projects || []).filter((p) => p.published);
   const base = all;
@@ -197,6 +205,7 @@ function App() {
             <img src="/vault.svg" alt="" />
             Vault
             {studio && <span className="plan">Studio</span>}
+            {owner && <span className="plan">Admin</span>}
           </Link>
           {explore && (
             <nav onClick={reset}>
@@ -207,6 +216,12 @@ function App() {
             </nav>
           )}
           <div className="row actions">
+            {owner && (
+              <Link to="/studio" className="btn admin">
+                <Settings2 />
+                <span>Studio</span>
+              </Link>
+            )}
             <button
               type="button"
               className="icon"
@@ -234,7 +249,11 @@ function App() {
         </div>
       </header>
       <main id="main" className="wrap">
-        {studio ? (
+        {owner ? (
+          <Suspense fallback={<p>Opening Platform Admin…</p>}>
+            <Owner />
+          </Suspense>
+        ) : studio ? (
           <Suspense fallback={<p>Opening Studio…</p>}>
             <Admin />
           </Suspense>

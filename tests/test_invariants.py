@@ -13,23 +13,27 @@ import models
 # ---------------------------------------------------------------------------
 def test_z3_invariant_authorization_and_visibility_lattice():
     """Check the tenant and quota rules independently of route integration tests."""
-    signed, owner, site_owner, published, live, cached, csrf, free, existing = z3.Bools(
-        "signed owner site_owner published live cached csrf free existing"
+    signed, owner, site_owner, published, live, cached, csrf, free = z3.Bools(
+        "signed owner site_owner published live cached csrf free"
     )
+    existing = z3.Int("existing")
     editor = z3.And(signed, z3.Or(owner, site_owner))
-    readable = z3.Or(editor, published)
+    hosted = z3.Bool("hosted")
+    readable = z3.Or(editor, z3.And(published, hosted))
     mutate = z3.And(csrf, editor)
-    create = z3.And(csrf, signed, z3.Not(z3.And(free, existing)))
+    create = z3.And(csrf, signed, z3.Not(z3.And(free, existing >= 3)))
     download = z3.And(csrf, readable, z3.Or(editor, live))
     run = z3.And(download, cached)
     for violation in (
         z3.And(z3.Not(editor), z3.Not(published), readable),
+        z3.And(z3.Not(editor), z3.Not(hosted), readable),
         z3.And(z3.Not(editor), mutate),
         z3.And(z3.Not(csrf), z3.Or(create, mutate, download, run)),
         z3.And(
             z3.Not(editor), z3.Or(z3.Not(published), z3.Not(live), z3.Not(cached)), run
         ),
-        z3.And(free, existing, create),
+        z3.And(free, existing >= 3, create),
+        z3.And(signed, csrf, free, existing >= 0, existing < 3, z3.Not(create)),
         z3.And(z3.Not(signed), z3.Or(create, mutate)),
     ):
         solver = z3.Solver()
@@ -253,46 +257,33 @@ def test_invariant_safe_accent_wcag_aa_universal_grid():
 # Invariant 8: Owner Escalation & BYOK Key Isolation (auth.py + app.py)
 # ---------------------------------------------------------------------------
 def test_z3_invariant_owner_escalation_and_byok_isolation():
-    """Prove unverified emails never gain Pro/owner access and Free users only get 1 initial hosted AI setup."""
-    email_present, email_verified, in_owners = z3.Bools(
-        "email_present email_verified in_owners"
+    """Pro is independent of owner access. Only eligible imports consume free AI."""
+    verified, listed, promoted, byok, server_key, importing, design, want_cover = (
+        z3.Bools("verified listed promoted byok server_key importing design want_cover")
     )
-    has_byok, byok_valid, has_server_key, is_import, free_setup_used = z3.Bools(
-        "has_byok byok_valid has_server_key is_import free_setup_used"
+    valid = z3.Bool("valid")
+    uses_byok = z3.And(byok, valid)
+    owner = z3.And(verified, listed)
+    pro = z3.Or(owner, promoted)
+    setups, covers, max_setups, max_covers = z3.Ints(
+        "setups covers max_setups max_covers"
     )
-    is_owner = z3.And(email_present, email_verified, in_owners)
-    is_pro = is_owner
-
-    # Policy:
-    # - If X-Gemini-Key header provided -> must be valid, uses BYOK (never server key, never consumes free setup)
-    # - Else -> Pro uses server key on any endpoint; Free uses server key ONLY on initial import when not free_setup_used
-    uses_byok = z3.And(has_byok, byok_valid)
-    uses_server = z3.And(
-        z3.Not(has_byok),
-        has_server_key,
-        z3.Or(is_pro, z3.And(is_import, z3.Not(free_setup_used))),
-    )
-    consumes_free_setup = z3.And(
-        z3.Not(is_pro),
-        z3.Not(has_byok),
-        has_server_key,
-        is_import,
-        z3.Not(free_setup_used),
-    )
-
+    hosted = z3.And(z3.Not(byok), server_key, design)
+    claim = z3.And(hosted, z3.Not(pro), importing, setups < max_setups)
+    cover = z3.And(claim, want_cover, covers < max_covers)
+    uses_server = z3.Or(z3.And(pro, hosted), claim)
+    after_setups = setups + z3.If(claim, 1, 0)
+    after_covers = covers + z3.If(cover, 1, 0)
     for violation in (
-        # Unverified email can NEVER become owner or pro
-        z3.And(z3.Not(email_verified), z3.Or(is_owner, is_pro)),
-        # Non-owner email can NEVER become pro
-        z3.And(z3.Not(in_owners), is_pro),
-        # Free user can NEVER consume server Gemini key on AI edits (/design, /cover)
-        z3.And(z3.Not(is_pro), z3.Not(is_import), uses_server),
-        # Free user who already used their 1 free setup can NEVER consume server key again
-        z3.And(z3.Not(is_pro), free_setup_used, uses_server),
-        # When BYOK header is sent, server key is NEVER used and free setup is NEVER consumed
-        z3.And(has_byok, z3.Or(uses_server, consumes_free_setup)),
-        # Invalid BYOK key is NEVER used
-        z3.And(z3.Not(byok_valid), uses_byok),
+        z3.And(z3.Not(valid), uses_byok),
+        z3.And(z3.Not(z3.And(verified, listed)), owner),
+        z3.And(z3.Not(pro), z3.Not(importing), uses_server),
+        z3.And(z3.Not(pro), setups >= max_setups, uses_server),
+        z3.And(byok, z3.Or(uses_server, claim, cover)),
+        z3.And(z3.Not(design), z3.Or(claim, cover)),
+        z3.And(cover, z3.Not(claim)),
+        z3.And(setups <= max_setups, after_setups > max_setups),
+        z3.And(covers <= max_covers, after_covers > max_covers),
     ):
         s = z3.Solver()
         s.add(violation)
@@ -395,11 +386,11 @@ def test_z3_invariant_pro_plan_monotonicity_and_unforgeability():
 # Invariant 12: Multi-Tenant Atomic Quota & Rollback Cleanliness (app.py store)
 # ---------------------------------------------------------------------------
 def test_z3_invariant_atomic_store_and_quota():
-    """Prove store() never leaves orphaned disk assets on failure and never breaches free-plan limit=1."""
+    """Prove store() never leaves orphaned disk assets on failure and never breaches the configured free limit."""
     count_before, limit = z3.Ints("count_before limit")
     valid_paths, db_ok = z3.Bools("valid_paths db_ok")
 
-    pre = z3.And(count_before >= 0, limit == 1)
+    pre = z3.And(count_before >= 0, limit >= 0)
     quota_ok = count_before < limit
     committed = z3.And(valid_paths, quota_ok, db_ok)
     count_after = z3.If(committed, count_before + 1, count_before)
@@ -411,7 +402,7 @@ def test_z3_invariant_atomic_store_and_quota():
     s.add(pre, assets_on_disk, z3.Not(committed))
     assert s.check() == z3.unsat
 
-    # Theorem 12b: Starting within quota (count_before <= 1), store() NEVER exceeds limit=1
+    # Theorem 12b: Starting within quota, store() stays within the configured limit
     s = z3.Solver()
     s.add(pre, count_before <= limit, count_after > limit)
     assert s.check() == z3.unsat

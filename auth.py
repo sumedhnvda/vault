@@ -23,6 +23,7 @@ LOCAL = {
 HANDLE = re.compile(r"[a-z0-9][a-z0-9-]{2,29}")
 RESERVED = {
     "admin",
+    "owner",
     "studio",
     "api",
     "project",
@@ -105,6 +106,7 @@ def verify(token, config):
     return {
         "uid": uid,
         "email": email,
+        "isOwner": owner,
         "plan": "pro" if owner else "free",
         "name": clean_name,
         "photo": photo
@@ -129,23 +131,61 @@ def handle_for(email, taken):
     return candidate
 
 
+def free_limit(name, default):
+    try:
+        return max(0, int(os.getenv("VAULT_FREE_" + name, default)))
+    except ValueError:
+        return default
+
+
+def free_hosting_days():
+    return free_limit("HOSTING_DAYS", 90)
+
+
+def with_entitlements(record, created_at=None):
+    user = dict(record)
+    legacy = int(bool(user.pop("freeSetupUsed", False)))
+    for key in ("freeAiSetupsUsed", "freeCoversUsed"):
+        user[key] = max(int(user.get(key, 0)), legacy)
+    created = user.setdefault("createdAt", created_at or time.time())
+    if "freeHostingUntil" not in user:
+        user["freeHostingUntil"] = created + free_hosting_days() * 86400
+    return user
+
+
+def validate_admin_changes(uid, changes):
+    if (
+        not isinstance(changes, dict)
+        or not changes
+        or set(changes) - {"plan", "extendHostingDays", "resetAiCredits"}
+    ):
+        raise BadRequest("Choose a plan, hosting extension or AI credit reset.")
+    if "plan" in changes and changes["plan"] not in ("free", "pro"):
+        raise BadRequest("Unknown plan.")
+    if uid == LOCAL["uid"] and changes.get("plan") == "free":
+        raise BadRequest("The local admin must stay on Pro.")
+    days = changes.get("extendHostingDays", 1)
+    if type(days) is not int or not 1 <= days <= 365:
+        raise BadRequest("Extend hosting by 1–365 days.")
+    if type(changes.get("resetAiCredits", False)) is not bool:
+        raise BadRequest("Choose whether to reset AI credits.")
+
+
 def profile(uid, old, taken, identity, changes):
     """Compute the new record while holding the transaction's read locks."""
     if identity is not None:
-        user = dict(identity)
+        user = {**(old or {}), **identity}
         if old:
             user.update(name=old["name"], handle=old["handle"])
             if old.get("plan") == "pro":
                 user["plan"] = "pro"
-            if old.get("freeSetupUsed"):
-                user["freeSetupUsed"] = True
         elif uid != LOCAL["uid"]:
             user["handle"] = handle_for(user["email"], taken)
             user["name"] = user["name"] or user["handle"]
-        return user
+        return with_entitlements(user)
     if not old:
         raise Unauthorized()
-    user = dict(old)
+    user = with_entitlements(old)
     if "name" in changes:
         name = changes["name"]
         if (
@@ -189,6 +229,39 @@ class Users:
             raise NotFound()
         return user
 
+    def claim_free_ai(
+        self, uid, max_setups, max_covers, want_cover=True
+    ) -> tuple[bool, bool]:
+        def claim(user):
+            if user["plan"] != "free" or user["freeAiSetupsUsed"] >= max_setups:
+                return None
+            user["freeAiSetupsUsed"] += 1
+            cover = want_cover and user["freeCoversUsed"] < max_covers
+            if cover:
+                user["freeCoversUsed"] += 1
+            return True, cover
+
+        return self._update(uid, claim) or (False, False)
+
+    def admin_update(self, uid, changes):
+        validate_admin_changes(uid, changes)
+
+        def apply(user):
+            if "plan" in changes:
+                user["plan"] = changes["plan"]
+            if days := changes.get("extendHostingDays"):
+                user["freeHostingUntil"] = (
+                    max(time.time(), user["freeHostingUntil"]) + days * 86400
+                )
+            if changes.get("resetAiCredits"):
+                user.update(freeAiSetupsUsed=0, freeCoversUsed=0)
+            return user
+
+        updated = self._update(uid, apply)
+        if updated is None:
+            raise NotFound()
+        return updated
+
 
 class SQLiteUsers(Users):
     def __init__(self, db):
@@ -201,6 +274,21 @@ class SQLiteUsers(Users):
         create table if not exists handles (handle text primary key, uid text unique not null references users(uid));
         """)
 
+        # Legacy SQLite profiles have no registration timestamp. Start their window once.
+        with db() as conn:
+            conn.execute("begin immediate")
+            legacy = conn.execute("""select uid,profile from users where
+                json_type(profile,'$.createdAt') is null or json_type(profile,'$.freeHostingUntil') is null
+                or json_type(profile,'$.freeAiSetupsUsed') is null or json_type(profile,'$.freeCoversUsed') is null
+                or json_type(profile,'$.freeSetupUsed') is not null""").fetchall()
+            conn.executemany(
+                "update users set profile=? where uid=?",
+                [
+                    (json.dumps(with_entitlements(json.loads(raw))), uid)
+                    for uid, raw in legacy
+                ],
+            )
+
     def clear_cache(self):
         with self._lock:
             self._users.clear()
@@ -208,44 +296,37 @@ class SQLiteUsers(Users):
 
     def lookup(self, handle):
         with self._lock:
-            uid = self._handles.get(handle)
-            if uid is not None:
-                return uid
-        row = (
-            self.db()
-            .execute("select uid from handles where handle=?", (handle,))
-            .fetchone()
-        )
-        if row:
-            with self._lock:
+            if handle not in self._handles:
+                row = (
+                    self.db()
+                    .execute("select uid from handles where handle=?", (handle,))
+                    .fetchone()
+                )
+                if not row:
+                    return None
                 self._handles[handle] = row[0]
-            return row[0]
-        return None
+            return self._handles[handle]
 
     def many(self, uids):
-        if not uids:
-            return {}
-        found = {}
-        missing = []
         with self._lock:
-            for uid in set(uids):
-                hit = self._users.get(uid)
-                if hit is not None:
-                    found[uid] = dict(hit)
-                else:
-                    missing.append(uid)
-        if missing:
-            marks = ",".join("?" for _ in missing)
-            rows = self.db().execute(
-                f"select uid,profile from users where uid in ({marks})", tuple(missing)
-            )
-            with self._lock:
-                for uid, value in rows:
-                    data = json.loads(value)
+            wanted = set(uids)
+            missing = list(wanted - self._users.keys())
+            for start in range(0, len(missing), 500):
+                batch = missing[start : start + 500]
+                marks = ",".join("?" for _ in batch)
+                for uid, value in self.db().execute(
+                    f"select uid,profile from users where uid in ({marks})", batch
+                ):
+                    data = with_entitlements(json.loads(value))
                     self._users[uid] = data
                     self._handles[data["handle"]] = uid
-                    found[uid] = dict(data)
-        return found
+            return {uid: dict(self._users[uid]) for uid in wanted if uid in self._users}
+
+    def list_all(self):
+        return [
+            with_entitlements(json.loads(row[0]))
+            for row in self.db().execute("select profile from users")
+        ]
 
     def save(self, uid, identity=None, changes=None):
         with self.db() as conn:
@@ -272,36 +353,42 @@ class SQLiteUsers(Users):
                 "insert into handles values(?,?) on conflict(uid) do update set handle=excluded.handle",
                 (user["handle"], uid),
             )
+        # Writers can finish in a different order than their commits.
         with self._lock:
-            if old and old["handle"] != user["handle"]:
+            if old:
                 self._handles.pop(old["handle"], None)
-            self._users[uid] = dict(user)
-            self._handles[user["handle"]] = uid
+            self._users.pop(uid, None)
         return user
 
-    def claim_free_setup(self, uid) -> bool:
+    def _update(self, uid, mutate):
         with self.db() as conn:
             conn.execute("begin immediate")
             row = conn.execute(
                 "select profile from users where uid=?", (uid,)
             ).fetchone()
             if not row:
-                return False
-            user = json.loads(row[0])
-            if user.get("plan") == "pro" or user.get("freeSetupUsed"):
-                return False
-            user["freeSetupUsed"] = True
-            conn.execute(
-                "update users set profile=? where uid=?", (json.dumps(user), uid)
-            )
+                return None
+            user = with_entitlements(json.loads(row[0]))
+            result = mutate(user)
+            if result is not None:
+                conn.execute(
+                    "update users set profile=? where uid=?", (json.dumps(user), uid)
+                )
         with self._lock:
-            self._users[uid] = dict(user)
-        return True
+            self._users.pop(uid, None)
+        return result
+
+
+def firestore_profile(snap):
+    created = getattr(snap, "create_time", None)
+    return with_entitlements(snap.to_dict(), created.timestamp() if created else None)
 
 
 class FirestoreUsers(Users):
     _CACHE_TTL = 60.0
     _CACHE_MAX = 2048
+    _generation = 0
+    _directory = None
 
     def __init__(self, project_id):
         from google.cloud import firestore
@@ -310,12 +397,26 @@ class FirestoreUsers(Users):
         self.users = self.client.collection("users")
         self.handles = self.client.collection("handles")
         self._lock = threading.Lock()
+        self._generation = 0
+        self._directory = None
         self._user_cache: OrderedDict[str, tuple[float, dict]] = OrderedDict()
         self._handle_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
-    def _cache_user(self, uid: str, user: dict, old_handle: str | None = None):
+    def _invalidate(self, uid, old_handle=None):
+        with self._lock:
+            self._generation += 1
+            self._directory = None
+            self._user_cache.pop(uid, None)
+            if old_handle:
+                self._handle_cache.pop(old_handle, None)
+
+    def _cache_user(
+        self, uid: str, user: dict, old_handle: str | None = None, generation=None
+    ):
         exp = time.monotonic() + self._CACHE_TTL
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return
             if old_handle and old_handle != user["handle"]:
                 self._handle_cache.pop(old_handle, None)
             self._user_cache[uid] = (exp, dict(user))
@@ -330,6 +431,7 @@ class FirestoreUsers(Users):
     def lookup(self, handle):
         now = time.monotonic()
         with self._lock:
+            generation = self._generation
             hit = self._handle_cache.get(handle)
             if hit and hit[0] > now:
                 self._handle_cache.move_to_end(handle)
@@ -341,6 +443,8 @@ class FirestoreUsers(Users):
         uid = snap.get("uid")
         if uid:
             with self._lock:
+                if generation != self._generation:
+                    return uid
                 self._handle_cache[handle] = (now + self._CACHE_TTL, uid)
                 self._handle_cache.move_to_end(handle)
                 while len(self._handle_cache) > self._CACHE_MAX:
@@ -354,6 +458,7 @@ class FirestoreUsers(Users):
         found = {}
         missing = []
         with self._lock:
+            generation = self._generation
             for uid in set(uids):
                 hit = self._user_cache.get(uid)
                 if hit and hit[0] > now:
@@ -362,14 +467,28 @@ class FirestoreUsers(Users):
                 else:
                     self._user_cache.pop(uid, None)
                     missing.append(uid)
-        if missing:
-            docs = [self.users.document(uid) for uid in missing]
+        for start in range(0, len(missing), 100):
+            docs = [self.users.document(uid) for uid in missing[start : start + 100]]
             for s in self.client.get_all(docs):
                 if s.exists:
-                    data = s.to_dict()
+                    data = firestore_profile(s)
                     found[s.id] = data
-                    self._cache_user(s.id, data)
+                    self._cache_user(s.id, data, generation=generation)
         return found
+
+    def list_all(self):
+        with self._lock:
+            generation = self._generation
+            if self._directory and self._directory[0] > time.monotonic():
+                return [dict(user) for user in self._directory[1]]
+        records = [firestore_profile(snap) for snap in self.users.stream()]
+        with self._lock:
+            if generation == self._generation and len(records) <= self._CACHE_MAX:
+                self._directory = (
+                    time.monotonic() + 30,
+                    [dict(user) for user in records],
+                )
+        return records
 
     def save(self, uid, identity=None, changes=None):
         from google.cloud import firestore
@@ -379,7 +498,8 @@ class FirestoreUsers(Users):
         @firestore.transactional
         def reserve(tx):
             doc = self.users.document(uid)
-            old = doc.get(transaction=tx).to_dict()
+            snap = doc.get(transaction=tx)
+            old = firestore_profile(snap) if snap.exists else None
             previous["handle"] = old["handle"] if old else None
 
             def taken(handle):
@@ -396,30 +516,28 @@ class FirestoreUsers(Users):
             return user
 
         saved = reserve(self.client.transaction())
-        self._cache_user(uid, saved, old_handle=previous["handle"])
+        self._invalidate(uid, previous["handle"])
         return saved
 
-    def claim_free_setup(self, uid) -> bool:
+    def _update(self, uid, mutate):
         from google.cloud import firestore
 
         @firestore.transactional
-        def claim(tx):
+        def update(tx):
             doc = self.users.document(uid)
             snap = doc.get(transaction=tx)
             if not snap.exists:
                 return None
-            user = snap.to_dict()
-            if user.get("plan") == "pro" or user.get("freeSetupUsed"):
-                return None
-            user["freeSetupUsed"] = True
-            tx.set(doc, user)
-            return user
+            user = firestore_profile(snap)
+            result = mutate(user)
+            if result is not None:
+                tx.set(doc, user)
+            return result
 
-        updated = claim(self.client.transaction())
-        if not updated:
-            return False
-        self._cache_user(uid, updated)
-        return True
+        result = update(self.client.transaction())
+        if result is not None:
+            self._invalidate(uid)
+        return result
 
 
 def user_store(db, config):

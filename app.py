@@ -1,3 +1,4 @@
+import atexit
 import base64
 import copy
 import hashlib
@@ -83,7 +84,7 @@ _IMG_LOCK = Lock()
 _IMG_MAX = 128
 
 _CACHE_LOCK = Lock()
-_LIST_CACHE: dict[tuple[str, int], list[dict]] = {}
+_LIST_CACHE: dict[tuple[str, int], tuple[float, list[dict]]] = {}
 _VAULT_CACHE: OrderedDict[tuple[str, int, str], dict] = OrderedDict()
 _VAULT_MAX = 256
 _PROJECT_CACHE: OrderedDict[tuple[str, int, str], tuple] = OrderedDict()
@@ -115,10 +116,78 @@ def _invalidate_caches(pid: str | None = None, evict_images: bool = False):
         _evict_project_images(pid)
 
 
+_STATS_LOCK = Lock()
+_PENDING_VIEWS: dict[tuple[str, str], int] = {}
+_PENDING_RUNS: dict[tuple[str, str], int] = {}
+_STATS_LAST_FLUSH = 0.0
+_STATS_PENDING_COUNT = 0
+
+
+def _record_stat(kind: str, pid: str):
+    global _STATS_PENDING_COUNT
+    key = (str(DATA), pid)
+    should_flush = False
+    now = time.monotonic()
+    with _STATS_LOCK:
+        bucket = _PENDING_VIEWS if kind == "views" else _PENDING_RUNS
+        bucket[key] = bucket.get(key, 0) + 1
+        _STATS_PENDING_COUNT += 1
+        if _STATS_PENDING_COUNT >= 25 or (now - _STATS_LAST_FLUSH) >= 5.0:
+            should_flush = True
+    if should_flush:
+        _flush_stats()
+
+
+def _flush_stats(target_data: Path | None = None):
+    global _STATS_LAST_FLUSH, _STATS_PENDING_COUNT
+    data_str = str(target_data or DATA)
+    with _STATS_LOCK:
+        views = {
+            pid: n for (d, pid), n in _PENDING_VIEWS.items() if d == data_str and n > 0
+        }
+        runs = {
+            pid: n for (d, pid), n in _PENDING_RUNS.items() if d == data_str and n > 0
+        }
+        for pid in views:
+            _PENDING_VIEWS.pop((data_str, pid), None)
+        for pid in runs:
+            _PENDING_RUNS.pop((data_str, pid), None)
+        _STATS_LAST_FLUSH = time.monotonic()
+        _STATS_PENDING_COUNT = sum(_PENDING_VIEWS.values()) + sum(
+            _PENDING_RUNS.values()
+        )
+    if not views and not runs:
+        return
+    try:
+        conn = sqlite3.connect(Path(data_str) / "vault.db", timeout=5)
+        try:
+            with conn:
+                if views:
+                    conn.executemany(
+                        "update projects set views=views+? where id=?",
+                        [(n, pid) for pid, n in views.items()],
+                    )
+                if runs:
+                    conn.executemany(
+                        "update projects set runs=runs+? where id=?",
+                        [(n, pid) for pid, n in runs.items()],
+                    )
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+
+
+atexit.register(_flush_stats)
+
+
 def clear_all_caches():
     _invalidate_caches()
     with _IMG_LOCK:
         _IMG_CACHE.clear()
+    with _STATS_LOCK:
+        _PENDING_VIEWS.clear()
+        _PENDING_RUNS.clear()
     if hasattr(users, "clear_cache"):
         users.clear_cache()
     demo.clear_caches()
@@ -168,14 +237,30 @@ def _evict_project_images(pid):
             _IMG_CACHE.pop(k, None)
 
 
+def free_project_limit():
+    return auth.free_limit("PROJECT_LIMIT", 3)
+
+
+def free_plan():
+    return {
+        "freeProjectLimit": free_project_limit(),
+        "freeHostingDays": auth.free_hosting_days(),
+        "freeAiSetups": auth.free_limit("AI_SETUPS", 3),
+        "freeAiCovers": auth.free_limit("AI_COVERS", 1),
+    }
+
+
 class PlanLimit(Exception):
     pass
 
 
 @app.errorhandler(PlanLimit)
 def plan_limit(_):
+    limit = free_project_limit()
+    days = auth.free_hosting_days()
+    duration = "3 months" if days == 90 else f"{days} day{'s' if days != 1 else ''}"
     return {
-        "error": "Free plan includes 1 project. Upgrade to Pro for unlimited projects.",
+        "error": f"Free includes {limit} project{'s' if limit != 1 else ''} and {duration} of free hosting. Upgrade to Pro for unlimited projects.",
         "code": "PLAN_LIMIT",
     }, 402
 
@@ -217,7 +302,7 @@ def store(pid, data, uid, limit, assets=None):
         with db():
             # Serialize the quota check and insert, including simultaneous imports.
             db().execute("begin immediate")
-            if limit and project_count(uid) >= limit:
+            if limit is not None and project_count(uid) >= limit:
                 raise PlanLimit
             db().execute(
                 "insert into projects(id,created,published,meta,files,owner_uid) values(?,?,?,?,?,?)",
@@ -252,9 +337,13 @@ def init():
     """)
     with db():
         db().execute("begin immediate")
-        if "owner_uid" not in {
-            row[1] for row in db().execute("pragma table_info(projects)")
-        }:
+        columns = {row[1] for row in db().execute("pragma table_info(projects)")}
+        for column in ("views", "runs"):
+            if column not in columns:
+                db().execute(
+                    f"alter table projects add column {column} integer not null default 0"
+                )
+        if "owner_uid" not in columns:
             db().execute(
                 "alter table projects add column owner_uid text not null default 'local-admin'"
             )
@@ -271,6 +360,8 @@ with app.app_context():
 
 @app.before_request
 def guard():
+    if request.path.startswith("/api/owner/"):
+        require_owner()
     if request.method not in ("GET", "HEAD", "OPTIONS"):
         if request.headers.get("X-Vault") != "1":
             abort(403)
@@ -341,13 +432,12 @@ def login():
         or not secrets.compare_digest(value.encode(), ADMIN.encode())
     ):
         return {"error": "That admin key doesn’t match."}, 401
-    start_session(users.get(auth.LOCAL["uid"]))
+    start_session(users.get(auth.LOCAL["uid"]), owner=True)
     return {"ok": True}
 
 
-def start_session(user):
+def start_session(user, *, owner):
     session.clear()
-    owner = user["plan"] == "pro"
     session.update(
         uid=user["uid"],
         email=user["email"],
@@ -365,7 +455,7 @@ def config():
         "googleAuth": bool(FIREBASE),
         "emailAuth": bool(FIREBASE),
         "adminKeyLogin": bool(ADMIN),
-        "freeProjectLimit": 1,
+        **free_plan(),
         "landingUrl": os.getenv("VAULT_LANDING_URL", ""),
     }
 
@@ -376,9 +466,11 @@ def firebase_login():
     if not isinstance(request.json, dict):
         abort(400)
     identity = auth.verify(request.json.get("idToken"), FIREBASE)
+    owner = identity.pop("isOwner") is True
     user = users.sign_in(identity)
     _invalidate_caches()
-    start_session(user)
+    # Only the newly verified identity can grant ownership. A stored Pro plan cannot.
+    start_session(user, owner=owner)
     return {"user": user}
 
 
@@ -399,14 +491,19 @@ def current_user():
 def account(user):
     pro = user["plan"] == "pro"
     has_key = bool(designer.key(DATA))
+    plan = free_plan()
+    remaining = max(0, plan["freeAiSetups"] - user["freeAiSetupsUsed"])
     return {
+        **plan,
+        "isOwner": session.get("is_owner") is True,
+        "freeHostingUntil": user["freeHostingUntil"],
+        "freeAiSetupsRemaining": remaining,
+        "freeCoversRemaining": max(0, plan["freeAiCovers"] - user["freeCoversUsed"]),
         "user": user,
         "projectCount": project_count(user["uid"]),
-        "projectLimit": None if pro else 1,
+        "projectLimit": None if pro else plan["freeProjectLimit"],
         "hasServerGemini": pro and has_key,
-        "freeAiSetupAvailable": (not pro)
-        and has_key
-        and not bool(user.get("freeSetupUsed")),
+        "freeAiSetupAvailable": not pro and has_key and remaining > 0,
     }
 
 
@@ -422,9 +519,150 @@ def me():
     return account(user)
 
 
+def require_owner():
+    if not session.get("uid"):
+        abort(401)
+    if session.get("is_owner") is not True:
+        abort(403)
+
+
+@app.patch("/api/owner/users/<uid>")
+def update_user(uid):
+    changes = request.get_json(silent=True)
+    user = users.admin_update(uid, changes)
+    _invalidate_caches()
+    return {"user": user}
+
+
+_storage_cache = None
+
+
+def storage_size():
+    # Avoid a remote filesystem walk on every moderation action.
+    global _storage_cache
+    key = (STORAGE, models.storage_generation())
+    cached = _storage_cache
+    if cached and cached[0] == key and cached[1] > time.monotonic():
+        return cached[2]
+    total = 0
+    for folder in ("assets", "models"):
+        for base, _, names in os.walk(STORAGE / folder):
+            for name in names:
+                try:
+                    total += os.stat(
+                        os.path.join(base, name), follow_symlinks=False
+                    ).st_size
+                except FileNotFoundError:
+                    continue
+    _storage_cache = (key, time.monotonic() + 30, total)
+    return total
+
+
+@app.get("/api/owner/overview")
+def overview():
+    _flush_stats()
+    fields = (
+        "uid",
+        "name",
+        "email",
+        "handle",
+        "photo",
+        "plan",
+        "createdAt",
+        "freeHostingUntil",
+        "freeAiSetupsUsed",
+        "freeCoversUsed",
+    )
+    directory = {}
+    for user in users.list_all():
+        directory[user["uid"]] = {
+            **{key: user[key] for key in fields},
+            "projectCount": 0,
+            "publishedCount": 0,
+            "draftCount": 0,
+            "totalViews": 0,
+            "totalRuns": 0,
+        }
+
+    # Read only the fields the console displays, never source files or generated layouts.
+    rows = db().execute("""
+        select id,owner_uid,created,published,views,runs,json_extract(meta,'$.title'),
+            json_extract(meta,'$.category'),json_extract(meta,'$.live'),
+            json_extract(meta,'$.count'),json_type(meta,'$.design')='object'
+        from projects order by created desc
+    """)
+    projects = []
+    for (
+        pid,
+        uid,
+        created,
+        pub,
+        views,
+        runs,
+        title,
+        category,
+        live,
+        count,
+        design,
+    ) in rows:
+        owner = directory.get(uid, {})
+        if owner:
+            owner["projectCount"] += 1
+            owner["publishedCount" if pub else "draftCount"] += 1
+            owner["totalViews"] += views
+            owner["totalRuns"] += runs
+        projects.append(
+            {
+                "id": pid,
+                "title": title,
+                "category": category,
+                "published": bool(pub),
+                "live": bool(live),
+                "created": created,
+                "views": views,
+                "runs": runs,
+                "count": count or 0,
+                "hasDesign": bool(design),
+                "ownerUid": uid,
+                "ownerHandle": owner.get("handle", ""),
+                "ownerName": owner.get("name", ""),
+                "ownerEmail": owner.get("email", ""),
+            }
+        )
+
+    records = sorted(directory.values(), key=lambda u: u["createdAt"], reverse=True)
+    published = sum(p["published"] for p in projects)
+    pro = sum(u["plan"] == "pro" for u in records)
+    stats = {
+        "totalUsers": len(records),
+        "freeUsers": len(records) - pro,
+        "proUsers": pro,
+        "userGoal": 1000,
+        "totalProjects": len(projects),
+        "publishedProjects": published,
+        "draftProjects": len(projects) - published,
+        "projectGoal": 3000,
+        "totalViews": sum(p["views"] for p in projects),
+        "totalRuns": sum(p["runs"] for p in projects),
+        "totalFreeAiSetupsUsed": sum(u["freeAiSetupsUsed"] for u in records),
+        "totalFreeCoversUsed": sum(u["freeCoversUsed"] for u in records),
+        "dbSizeBytes": db().execute("pragma page_count").fetchone()[0]
+        * db().execute("pragma page_size").fetchone()[0],
+        "storageSizeBytes": storage_size(),
+        **free_plan(),
+    }
+    return {
+        "stats": stats,
+        "users": records,
+        "projects": projects,
+        "viewerUid": session["uid"],
+    }
+
+
 def can_edit(uid):
     return bool(
-        session.get("uid") and (session["uid"] == uid or session.get("is_owner"))
+        session.get("uid")
+        and (session["uid"] == uid or session.get("is_owner") is True)
     )
 
 
@@ -481,6 +719,17 @@ def _fetch_project_record(pid, for_write=False):
     return uid, created, pub, dict(meta), files, spec
 
 
+def hosting_until(user):
+    return float("inf") if user["plan"] == "pro" else user["freeHostingUntil"]
+
+
+def publicly_available(uid, published):
+    if not published:
+        return False
+    owner = users.get(uid)
+    return owner is not None and hosting_until(owner) > time.time()
+
+
 def load_project(pid, edit=False):
     if edit and not session.get("uid"):
         abort(401)
@@ -491,7 +740,7 @@ def load_project(pid, edit=False):
     if not can_edit(uid):
         if edit:
             abort(403)
-        if not published:
+        if not publicly_available(uid, published):
             abort(404)
     return uid, created, published, meta, files
 
@@ -501,7 +750,7 @@ def load_project_with_spec(pid):
     if not rec:
         abort(404)
     uid, created, published, meta, files, spec = rec
-    if not can_edit(uid) and not published:
+    if not can_edit(uid) and not publicly_available(uid, published):
         abort(404)
     return uid, created, published, meta, files, spec
 
@@ -515,8 +764,8 @@ def project_list(user=None, mine=False):
         ck = (str(DATA), _db_sig())
         with _CACHE_LOCK:
             cached = _LIST_CACHE.get(ck)
-            if cached is not None:
-                return [dict(item) for item in cached]
+            if cached is not None and cached[0] > time.time():
+                return [dict(item) for item in cached[1]]
     condition = "owner_uid=?" if mine else "published=1"
     if user and not mine:
         condition += " and owner_uid=?"
@@ -531,6 +780,11 @@ def project_list(user=None, mine=False):
     )
     # Batch distinct profile reads instead of one Firestore call per card.
     owners = {user["uid"]: user} if user else users.many({row[3] for row in rows})
+    if not mine:
+        now = time.time()
+        owners = {
+            uid: owner for uid, owner in owners.items() if hosting_until(owner) > now
+        }
     result = [
         dict(
             json.loads(meta),
@@ -543,9 +797,12 @@ def project_list(user=None, mine=False):
         if uid in owners
     ]
     if not user and not mine:
+        # A hosting window can close without a write. Expire the list at its first deadline.
+        expires = min((hosting_until(u) for u in owners.values()), default=float("inf"))
         with _CACHE_LOCK:
-            _LIST_CACHE.clear()
-            _LIST_CACHE[(str(DATA), _db_sig())] = [dict(item) for item in result]
+            if ck == (str(DATA), _db_sig()):
+                _LIST_CACHE.clear()
+                _LIST_CACHE[ck] = (expires, [dict(item) for item in result])
     return result
 
 
@@ -560,7 +817,7 @@ def projects():
             projects=project_list(user, mine=True),
         )
     return {
-        "admin": bool(session.get("is_owner")),
+        "admin": session.get("is_owner") is True,
         "signedIn": bool(session.get("uid")),
         "projects": project_list(),
     }
@@ -571,7 +828,7 @@ def vault(handle):
     ck = (str(DATA), _db_sig(), handle)
     with _CACHE_LOCK:
         cached = _VAULT_CACHE.get(ck)
-        if cached is not None:
+        if cached is not None and cached["expires"] > time.time():
             _VAULT_CACHE.move_to_end(ck)
             return {
                 "owner": dict(cached["owner"]),
@@ -581,6 +838,7 @@ def vault(handle):
     payload = {
         "owner": {k: user[k] for k in ("handle", "name", "photo")},
         "projects": project_list(user),
+        "expires": hosting_until(user),
     }
     with _CACHE_LOCK:
         _VAULT_CACHE[ck] = payload
@@ -603,8 +861,11 @@ def gemini_key(user=None):
         return token
     if user is None and session.get("uid"):
         user = users.get(session["uid"])
-    plan = user["plan"] if user else session.get("plan")
-    return designer.key(DATA) if plan == "pro" else ""
+    if user and user["plan"] == "pro":
+        return designer.key(DATA)
+    if request.endpoint != "upload":
+        raise ImportProblem("Add your own Gemini API key in Studio for AI edits.")
+    return ""
 
 
 def add_image(pid, meta, raw):
@@ -621,8 +882,8 @@ def upload():
     user = current_user()
     uid = user["uid"]
     _rate_limit("import", uid, 12, 300)
-    limit = 1 if user["plan"] == "free" else None
-    if limit and project_count(uid) >= limit:
+    limit = free_project_limit() if user["plan"] == "free" else None
+    if limit is not None and project_count(uid) >= limit:
         raise PlanLimit
     token = gemini_key(user)
     link = request.form.get("url", "").strip()
@@ -638,10 +899,21 @@ def upload():
     spec = demo.form_for(files, known_models=known)
     changed = False
     wants_design = request.form.get("design", "yes") != "no"
-    if wants_design and not token and user["plan"] == "free":
+    cover_allowed = True
+    hosted_free = wants_design and not token and user["plan"] == "free"
+    if hosted_free:
         server_token = designer.key(DATA)
-        if server_token and users.claim_free_setup(uid):
-            token = server_token
+        if server_token:
+            plan = free_plan()
+            ui_allowed, cover_allowed = users.claim_free_ai(
+                uid,
+                plan["freeAiSetups"],
+                plan["freeAiCovers"],
+                want_cover=not meta.get("cover")
+                or (spec.get("media") == "image" and "example" not in spec),
+            )
+            if ui_allowed:
+                token = server_token
     if token and wants_design:
         try:
             page = designer.generate(token, files, meta, spec)
@@ -656,10 +928,13 @@ def upload():
             changed = True
             # Auto-generate a realistic sample photo if a CV script was uploaded without one.
             if (
-                spec.get("media") == "image"
+                cover_allowed
+                and spec.get("media") == "image"
                 and "example" not in spec
                 and suggested.get("samplePhotoPrompt")
             ):
+                # A failed sample request also spends the single hosted image attempt.
+                cover_allowed = not hosted_free
                 try:
                     raw_sample = designer.generate_image(
                         token, suggested["samplePhotoPrompt"], photo=True
@@ -702,7 +977,11 @@ def upload():
                             meta["previewOutputs"] = preview_out
                     except ImportProblem:
                         pass
-                if not meta.get("cover") and suggested.get("coverPrompt"):
+                if (
+                    cover_allowed
+                    and not meta.get("cover")
+                    and suggested.get("coverPrompt")
+                ):
                     try:
                         raw_cover = designer.generate_image(
                             token, suggested["coverPrompt"], photo=False
@@ -746,7 +1025,7 @@ def image(pid, idx):
             while len(_ACCESS_CACHE) > _ACCESS_MAX:
                 _ACCESS_CACHE.popitem(last=False)
     published, owner_uid = access
-    if not (published or can_edit(owner_uid)):
+    if not can_edit(owner_uid) and not publicly_available(owner_uid, published):
         abort(404)
     key = (data_key, pid, idx)
     with _IMG_LOCK:
@@ -780,7 +1059,7 @@ def image(pid, idx):
 
 @app.route("/api/projects/<pid>", methods=["GET", "PATCH", "DELETE"])
 def detail(pid):
-    if request.method == "GET":
+    if request.method in ("GET", "HEAD"):
         uid, created, pub, meta, files, spec = load_project_with_spec(pid)
         model_status = models.status_for(STORAGE, pid, meta.get("models", []))
         meta.pop("designDraft", None)
@@ -791,6 +1070,8 @@ def detail(pid):
         owner = users.get(uid)
         if not owner:
             abort(404)
+        if not editable and request.method == "GET":
+            _record_stat("views", pid)
         return dict(
             meta,
             id=pid,
@@ -807,6 +1088,9 @@ def detail(pid):
     if request.method == "DELETE":
         with db():
             db().execute("delete from projects where id=?", (pid,))
+        with _STATS_LOCK:
+            _PENDING_VIEWS.pop((str(DATA), pid), None)
+            _PENDING_RUNS.pop((str(DATA), pid), None)
         _invalidate_caches(pid, evict_images=True)
         models.clear_project_storage(STORAGE, pid)
         return {"ok": True}
@@ -1014,17 +1298,17 @@ def run_demo(pid):
                 (pid, *[int(x) for x in needed_idxs]),
             )
         }
-    return {
-        "items": demo.run(
-            files,
-            spec,
-            values,
-            images,
-            photo,
-            asset_dir=STORAGE / "assets" / pid,
-            model_dir=models.project_model_dir(STORAGE, pid),
-        )
-    }
+    items = demo.run(
+        files,
+        spec,
+        values,
+        images,
+        photo,
+        asset_dir=STORAGE / "assets" / pid,
+        model_dir=models.project_model_dir(STORAGE, pid),
+    )
+    _record_stat("runs", pid)
+    return {"items": items}
 
 
 @app.get("/api/projects/<pid>/form")

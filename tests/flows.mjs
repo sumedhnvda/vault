@@ -90,6 +90,7 @@ srv.serve_forever()`,
       ...process.env,
       VAULT_DATA: join(folder, "data"),
       VAULT_ADMIN_KEY: key,
+      VAULT_LANDING_URL: "https://vault.sumedhnavuda.com",
       GEMINI_API_KEY: "",
       FIREBASE_WEB_CONFIG: JSON.stringify({
         apiKey: randomBytes(20).toString("hex"),
@@ -307,7 +308,7 @@ try {
   }
   await credentials();
   await click("Create account");
-  await page.getByText("Free · 0/1 project", { exact: true }).waitFor();
+  await page.getByText("Free · 0/3 projects", { exact: true }).waitFor();
   assert.ok(authCalls.includes("signUp") && authCalls.includes("update"));
   assert.equal(await page.locator(".item").count(), 0);
   await click("Edit profile");
@@ -360,7 +361,38 @@ try {
     "/api/projects/",
   );
   await link("Studio");
-  await page.getByText("Free · 1/1 project", { exact: true }).waitFor();
+  await page.getByText("Free · 1/3 projects", { exact: true }).waitFor();
+  assert.equal(await role("link", "Platform Admin").count(), 0);
+  await click("Remove key");
+  for (const i of [2, 3]) {
+    await click("Import project");
+    await page
+      .locator("input[type=file]")
+      .first()
+      .setInputFiles({
+        name: "experiment_" + i + ".py",
+        mimeType: "text/plain",
+        buffer: Buffer.from("print(" + i + ")"),
+      });
+    await page.getByLabel("Title", { exact: true }).fill("Experiment " + i);
+    await click("Save draft");
+    await page
+      .getByText("Free · " + i + "/3 projects", { exact: true })
+      .waitFor();
+  }
+  assert.equal(await page.locator(".item").count(), 3);
+  const fourth = await page.request.post(url + "/api/import", {
+    headers: { "X-Vault": "1" },
+    multipart: {
+      files: {
+        name: "fourth.py",
+        mimeType: "text/plain",
+        buffer: Buffer.from("print(4)"),
+      },
+    },
+  });
+  assert.equal(fourth.status(), 402);
+  assert.equal((await fourth.json()).code, "PLAN_LIMIT");
   await click("Import project");
   await role("dialog", "Upgrade to Pro (Coming soon)").waitFor();
   await click("Back to projects");
@@ -400,9 +432,103 @@ try {
   await role("heading", "Maker Lab").waitFor();
   assert.equal(await role("link", "Studio").count(), 0);
   assert.ok(authCalls.includes("signInWithPassword"));
+  await page.goto(url + "/owner");
+  await role("heading", "Restricted access").waitFor();
+  assert.equal(await page.locator("table").count(), 0);
+  await link("Back to Studio");
+  await click("Sign out");
+  await role("heading", /Explore projects/).waitFor();
+  await page.goto(url + "/owner");
+  await role("heading", "Restricted access").waitFor();
+  await link("Back to Studio");
+  await page.locator("summary").click();
+  await page.getByLabel("Admin key").fill(key);
+  await click("Sign in with admin key");
+  await link("Platform Admin");
+  await role("heading", "Platform Admin").waitFor();
+  assert.equal(new URL(page.url()).pathname, "/owner");
+  const goal = (name) =>
+    page
+      .getByRole("progressbar", { name, exact: true })
+      .evaluate((el) => [el.value, el.max]);
+  assert.deepEqual(await goal("Users"), [2, 1000]);
+  assert.deepEqual(await goal("Projects"), [5, 3000]);
+  assert.equal(await page.locator(".metric").count(), 6);
+  async function checkConsoleWidths() {
+    for (const width of [320, 390, 768, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      assert.ok(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+        "Owner overflow at " + width,
+      );
+      if (width === 320)
+        assert.ok(
+          await page
+            .locator(".owner-table")
+            .evaluate((el) => el.scrollWidth > el.clientWidth),
+        );
+    }
+  }
+  await checkConsoleWidths();
+  await page.getByLabel("Search users").fill("maker@");
+  assert.equal(await page.locator("tbody tr").count(), 1);
+  await click("Free");
+  const maker = page
+    .locator("tbody tr")
+    .filter({ hasText: "maker@example.org" });
+  await maker.getByText("90d left").waitFor();
+  assert.equal(
+    await maker.locator(".owner-url").getAttribute("href"),
+    "https://vault.sumedhnavuda.com/@maker-lab",
+  );
+  await click("+90d");
+  await maker.getByText("180d left").waitFor();
+  await click("Promote Pro");
+  await page.getByText("No matching users.").waitFor();
+  await click("Pro");
+  await role("button", "Set Free").waitFor();
+  await click("Filter projects");
+  assert.equal(await page.locator("tbody tr").count(), 3);
+  await checkConsoleWidths();
+  await click("Draft");
+  assert.equal(await page.locator("tbody tr").count(), 2);
+  await page.getByLabel("Search projects").fill("Experiment 3");
+  await click("Publish");
+  await page.getByText("No matching projects.").waitFor();
+  await click("Published");
+  await click("Unpublish");
+  await page.getByText("No matching projects.").waitFor();
+  await click("All");
+  await click("Delete");
+  await role("dialog", "Delete project?").waitFor();
+  await click("Cancel");
+  await click("Delete");
+  await click("Delete project");
+  await page.getByText("No matching projects.").waitFor();
+  await click("All Projects");
+  assert.equal(await page.locator("tbody tr").count(), 4);
+  await page.getByLabel("Search projects").fill("Experiment 2");
+  await link("Edit");
+  await role("heading", "Review draft").waitFor();
+  assert.equal(
+    await page.getByLabel("Title", { exact: true }).inputValue(),
+    "Experiment 2",
+  );
+  await page.goto(url + "/studio");
+  await click("Sign out");
+  await role("heading", /Explore projects/).waitFor();
+  await page.goto(url + "/studio");
+  await credentials();
+  await click("Sign in");
+  await page.getByText("Pro · Unlimited").waitFor();
+  assert.equal(await role("link", "Platform Admin").count(), 0);
+  await page.goto(url + "/owner");
+  await role("heading", "Restricted access").waitFor();
   assert.deepEqual(errors, []);
   console.log(
-    "Studio registration, sign-in, public profiles, Free limits, BYOK, mobile, live demos, imports, publishing and access checks passed.",
+    "Studio registration, sign-in, public profiles, Free limits, owner dashboard, moderation, BYOK, mobile, live demos, imports, publishing and access checks passed.",
   );
 } catch (e) {
   console.error(errors, await page?.locator("body").innerText());

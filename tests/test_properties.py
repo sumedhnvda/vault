@@ -293,6 +293,9 @@ def test_generated_handles_remain_valid_after_collisions(prefix):
 @settings(max_examples=80)
 @given(
     old_plan=st.sampled_from(["free", "pro"]),
+    legacy=st.booleans(),
+    setups=st.integers(0, 10),
+    covers=st.integers(0, 10),
     id_plan=st.sampled_from(["free", "pro"]),
     old_name=st.text(
         alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs")),
@@ -306,7 +309,7 @@ def test_generated_handles_remain_valid_after_collisions(prefix):
     ),
 )
 def test_prop_profile_relogin_preserves_custom_fields_and_pro(
-    old_plan, id_plan, old_name, new_name
+    old_plan, id_plan, old_name, new_name, legacy, setups, covers
 ):
     import auth
 
@@ -317,6 +320,11 @@ def test_prop_profile_relogin_preserves_custom_fields_and_pro(
         "handle": "custom-handle",
         "photo": "",
         "plan": old_plan,
+        "createdAt": 123.5,
+        "freeHostingUntil": 8765432.1,
+        "freeSetupUsed": legacy,
+        "freeAiSetupsUsed": setups,
+        "freeCoversUsed": covers,
     }
     identity = {
         "uid": "u-1",
@@ -326,6 +334,11 @@ def test_prop_profile_relogin_preserves_custom_fields_and_pro(
         "plan": id_plan,
     }
     merged = auth.profile("u-1", old, lambda _: False, identity=identity, changes=None)
+    assert merged["createdAt"] == old["createdAt"]
+    assert merged["freeHostingUntil"] == old["freeHostingUntil"]
+    assert merged["freeAiSetupsUsed"] == max(setups, int(legacy))
+    assert merged["freeCoversUsed"] == max(covers, int(legacy))
+    assert "freeSetupUsed" not in merged
     assert merged["handle"] == "custom-handle"
     assert merged["name"] == old["name"]
     assert merged["plan"] == (
@@ -369,6 +382,7 @@ def test_prop_firebase_verify_sanitization_and_owner_gate(
         else:
             out = auth.verify("tok", {"projectId": "p"})
             assert out["plan"] == ("pro" if verified else "free")
+            assert out["isOwner"] is verified
             assert len(out["name"]) <= 80 and out["name"].isprintable()
             assert out["photo"] == "" or out["photo"].startswith("https://")
     finally:

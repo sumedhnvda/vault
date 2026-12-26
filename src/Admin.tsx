@@ -14,6 +14,7 @@ import {
   LogOut,
   Pencil,
   Plus,
+  ShieldCheck,
   Sparkles,
   Trash2,
   X,
@@ -76,7 +77,7 @@ function Importer({
   close,
 }: {
   designer: boolean;
-  freeSetup?: boolean;
+  freeSetup?: StudioData;
   account: { uid: string; gemini: string };
   open: (id: string) => void;
   onLimit: () => void;
@@ -139,10 +140,11 @@ function Importer({
     <Modal title="Import project" close={() => !busy && close()}>
       <p>
         {designer
-          ? freeSetup
-            ? "Your first project setup includes free AI title, cover, and custom demo UI via Gemini. Review everything before publishing."
-            : "With AI enabled, Vault sends code and documentation to Gemini. Review the generated title, cover and demo before publishing."
+          ? "When AI is on, Vault sends code and documentation to Gemini. Review your private draft before publishing."
           : "Start a private draft from your code. You can review and edit everything before publishing."}
+        {freeSetup && (
+          <> {creditSummary(freeSetup)} Use your own Gemini key for AI edits.</>
+        )}
       </p>
       {designer && !busy && (
         <label className="live-switch">
@@ -151,7 +153,7 @@ function Importer({
             checked={design}
             onChange={(e) => enable(e.target.checked)}
           />
-          Auto-generate title, cover image, and custom demo UI with Gemini
+          Generate a title, summary and custom demo UI with Gemini
         </label>
       )}
       {busy ? (
@@ -159,7 +161,7 @@ function Importer({
           <LoaderCircle className="spin" />
           <p>
             {design
-              ? "Understanding your code, crafting the cover & interactive UI…"
+              ? "Preparing your project and demo interface…"
               : "Reading files and preparing your project…"}
           </p>
         </div>
@@ -199,9 +201,8 @@ function Importer({
               Python, notebooks, folders, ZIP, or small weights · up to 50 MB
             </p>
             <small>
-              {designer
-                ? "AI builds the title, cover & UI. Larger weights (>50 MB) can be linked from Hugging Face, Google Drive, or GitHub next."
-                : "Larger weights (>50 MB) can be linked from Hugging Face, Google Drive, or GitHub after import."}
+              Link larger weights after import from Hugging Face, Google Drive
+              or GitHub.
             </small>
             <div className="row">
               <button className="btn" onClick={() => file.current?.click()}>
@@ -1015,8 +1016,24 @@ type StudioData = {
   projects: Project[];
   projectLimit: number | null;
   designer: boolean;
-  freeAiSetupAvailable?: boolean;
+  isOwner: boolean;
+  freeAiSetupAvailable: boolean;
+  freeAiSetups: number;
+  freeAiCovers: number;
+  freeAiSetupsRemaining: number;
+  freeCoversRemaining: number;
+  freeHostingDays: number;
+  freeHostingUntil: number;
 };
+
+function hostingDuration(days: number) {
+  return days === 90 ? "3 months" : days + (days === 1 ? " day" : " days");
+}
+
+function creditSummary(data: StudioData) {
+  const covers = data.freeAiCovers;
+  return `${data.freeAiSetupsRemaining}/${data.freeAiSetups} free AI interface setups left. ${data.freeCoversRemaining}/${covers} free AI ${covers === 1 ? "cover" : "covers"} left.`;
+}
 
 function Profile({ data, reload }: { data: StudioData; reload: Reload }) {
   const { user, projects, projectLimit } = data;
@@ -1033,8 +1050,21 @@ function Profile({ data, reload }: { data: StudioData; reload: Reload }) {
             <span className="plan">
               {projectLimit === null
                 ? "Pro · Unlimited"
-                : "Free · " + projects.length + "/" + projectLimit + " project"}
+                : "Free · " +
+                  projects.length +
+                  "/" +
+                  projectLimit +
+                  (projectLimit === 1 ? " project" : " projects")}
             </span>
+            {projectLimit !== null && (
+              <small>
+                {data.freeHostingUntil * 1000 > Date.now()
+                  ? hostingDuration(data.freeHostingDays) +
+                    " free · Hosting until " +
+                    new Date(data.freeHostingUntil * 1000).toLocaleDateString()
+                  : "Free hosting ended. Public links are paused. You can still edit your projects."}
+              </small>
+            )}
           </div>
           <Link className="creator" to={"/@" + user.handle}>
             @{user.handle}
@@ -1051,6 +1081,12 @@ function Profile({ data, reload }: { data: StudioData; reload: Reload }) {
           Edit profile
         </button>
         <ShareVault handle={user.handle} />
+        {data.isOwner && (
+          <Link to="/owner" className="btn">
+            <ShieldCheck />
+            Platform Admin
+          </Link>
+        )}
       </div>
       {editing && (
         <Modal title="Edit profile" close={() => edit(false)}>
@@ -1115,11 +1151,11 @@ function Profile({ data, reload }: { data: StudioData; reload: Reload }) {
 
 function GeminiKey({
   active,
-  freeSetupAvailable,
+  data,
   save,
 }: {
   active: boolean;
-  freeSetupAvailable?: boolean;
+  data: StudioData;
   save: (key: string) => void;
 }) {
   const [error, fail] = useState("");
@@ -1128,18 +1164,17 @@ function GeminiKey({
       <div className="grow">
         <h3 className="row">
           <Sparkles /> Gemini API key{" "}
-          <small>
-            {active
-              ? "Active in this tab"
-              : freeSetupAvailable
-                ? "1st setup included free"
-                : "Needed for AI edits"}
-          </small>
+          <small>{active ? "Active in this tab" : "Needed for AI edits"}</small>
         </h3>
         <p>
-          {freeSetupAvailable && !active
-            ? "Your first project’s AI title, cover, and custom demo UI are included free. Add your own key anytime to redesign the UI or regenerate covers."
-            : "Use your own key for AI UI redesigns, cover edits, and new imports. It’s saved only in this tab’s session and sent through Vault to Gemini for AI requests."}
+          {data.user.plan === "free" && <>{creditSummary(data)} </>}
+          {active
+            ? "Imports and AI edits use your key. It stays in this tab’s session and is sent through Vault to Gemini only for AI requests."
+            : data.freeAiSetupAvailable
+              ? "Use your own key for AI edits and extra covers. Other projects use a plot or an abstract cover."
+              : data.user.plan === "free" && data.freeAiSetupsRemaining > 0
+                ? "Hosted AI is unavailable. You can import without AI or use your own key for imports and edits."
+                : "Add your own key for AI imports and edits. It stays in this tab’s session."}
         </p>
       </div>
       {active ? (
@@ -1233,11 +1268,7 @@ function Studio({ data, reload }: { data: StudioData; reload: Reload }) {
     <>
       <Profile data={data} reload={reload} />
       {(user.plan === "free" || !data.designer) && (
-        <GeminiKey
-          active={!!gemini}
-          freeSetupAvailable={data.freeAiSetupAvailable}
-          save={saveKey}
-        />
+        <GeminiKey active={!!gemini} data={data} save={saveKey} />
       )}
       <div className="row between section">
         <div>
@@ -1311,7 +1342,7 @@ function Studio({ data, reload }: { data: StudioData; reload: Reload }) {
       {upload && (
         <Importer
           designer={designer || !!data.freeAiSetupAvailable}
-          freeSetup={!designer && !!data.freeAiSetupAvailable}
+          freeSetup={!designer && data.freeAiSetupAvailable ? data : undefined}
           account={{ uid: user.uid, gemini }}
           open={async (id) => {
             await reload();
@@ -1330,12 +1361,15 @@ function Studio({ data, reload }: { data: StudioData; reload: Reload }) {
           close={() => promptUpgrade(false)}
         >
           <p>
-            Free includes one project, whether it’s a draft or published. Pro
-            will unlock unlimited projects and hosted AI credits.
+            Free includes {projectLimit}{" "}
+            {projectLimit === 1 ? "project" : "projects"} hosted free for{" "}
+            {hostingDuration(data.freeHostingDays)}. Drafts and published
+            projects both count. Pro will unlock unlimited projects.
           </p>
+          <p>{creditSummary(data)} AI edits require your own Gemini key.</p>
           <p>
-            You can keep editing your current project or delete it to make room
-            for a new one.
+            Delete a project to make room for another. This won’t reset your AI
+            credits.
           </p>
           <button className="btn primary" onClick={() => promptUpgrade(false)}>
             Back to projects

@@ -9,6 +9,11 @@
       "permanent": false
     },
     {
+      "source": "/owner",
+      "destination": "https://vault-699927035255.asia-south1.run.app/owner",
+      "permanent": false
+    },
+    {
       "source": "/admin",
       "destination": "https://vault-699927035255.asia-south1.run.app/studio",
       "permanent": false
