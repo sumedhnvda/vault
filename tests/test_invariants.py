@@ -22,9 +22,19 @@ def test_z3_invariant_authorization_and_visibility_lattice():
     readable = z3.Or(editor, z3.And(published, hosted))
     mutate = z3.And(csrf, editor)
     create = z3.And(csrf, signed, z3.Not(z3.And(free, existing >= 3)))
-    download = z3.And(csrf, readable, z3.Or(editor, live))
+    paused_runs, paused_signups, existing_user = z3.Bools(
+        "paused_runs paused_signups existing_user"
+    )
+    login = z3.Or(existing_user, site_owner, z3.Not(paused_signups))
+    download = z3.And(
+        csrf, readable, z3.Or(editor, live), z3.Or(site_owner, z3.Not(paused_runs))
+    )
     run = z3.And(download, cached)
     for violation in (
+        z3.And(paused_runs, z3.Not(site_owner), z3.Or(run, download)),
+        z3.And(paused_signups, z3.Not(site_owner), z3.Not(existing_user), login),
+        z3.And(z3.Or(existing_user, site_owner), z3.Not(login)),
+        z3.And(published, hosted, z3.Not(readable)),
         z3.And(z3.Not(editor), z3.Not(published), readable),
         z3.And(z3.Not(editor), z3.Not(hosted), readable),
         z3.And(z3.Not(editor), mutate),
@@ -269,12 +279,43 @@ def test_z3_invariant_owner_escalation_and_byok_isolation():
         "setups covers max_setups max_covers"
     )
     hosted = z3.And(z3.Not(byok), server_key, design)
-    claim = z3.And(hosted, z3.Not(pro), importing, setups < max_setups)
-    cover = z3.And(claim, want_cover, covers < max_covers)
+    # One serializable claim between explicit owner resets. Both counters
+    # start at zero. Preservation by one transaction gives induction over any
+    # number of users or attempts, assuming fixed nonnegative limits.
+    global_setups, global_covers, setup_cap, cover_cap = z3.Ints(
+        "global_setups global_covers setup_cap cover_cap"
+    )
+    paused = z3.Bool("pauseFreeAi")
+    claim = z3.And(
+        hosted,
+        verified,
+        z3.Not(pro),
+        importing,
+        z3.Not(paused),
+        setups < max_setups,
+        global_setups < setup_cap,
+    )
+    cover = z3.And(claim, want_cover, covers < max_covers, global_covers < cover_cap)
+    next_setups = global_setups + z3.If(claim, 1, 0)
+    next_covers = global_covers + z3.If(cover, 1, 0)
     uses_server = z3.Or(z3.And(pro, hosted), claim)
     after_setups = setups + z3.If(claim, 1, 0)
     after_covers = covers + z3.If(cover, 1, 0)
     for violation in (
+        z3.And(global_setups <= setup_cap, next_setups > setup_cap),
+        z3.And(global_covers <= cover_cap, next_covers > cover_cap),
+        next_setups < global_setups,
+        next_covers < global_covers,
+        z3.And(
+            z3.Or(paused, z3.Not(verified)),
+            z3.Or(
+                next_setups != global_setups,
+                next_covers != global_covers,
+                after_setups != setups,
+                after_covers != covers,
+                z3.And(z3.Not(pro), uses_server),
+            ),
+        ),
         z3.And(z3.Not(valid), uses_byok),
         z3.And(z3.Not(z3.And(verified, listed)), owner),
         z3.And(z3.Not(pro), z3.Not(importing), uses_server),

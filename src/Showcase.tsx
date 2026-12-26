@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import {
   api,
+  ApiError,
   formatBytes,
   img,
   type Full,
@@ -401,6 +402,13 @@ export default function Showcase({ p }: { p: Full }) {
   );
   const [downloading, setDownloading] = useState(false);
   const [modelError, setModelError] = useState("");
+  const [highLoad, setHighLoad] = useState("");
+  const paused = p.pauseLiveRuns || !!highLoad;
+  const banner = p.notice && (
+    <p className="notice guard-banner" role="status">
+      {p.notice}
+    </p>
+  );
   useEffect(() => {
     setModelStatus(p.modelStatus || []);
   }, [p.id, p.modelStatus]);
@@ -414,7 +422,9 @@ export default function Showcase({ p }: { p: Full }) {
       const res = await api("projects/" + p.id + "/models/download", "POST");
       setModelStatus(res.models || []);
     } catch (e) {
-      setModelError((e as Error).message);
+      if (e instanceof ApiError && e.code === "HIGH_LOAD")
+        setHighLoad(e.message);
+      else setModelError((e as Error).message);
     } finally {
       setDownloading(false);
     }
@@ -482,7 +492,9 @@ export default function Showcase({ p }: { p: Full }) {
           stage?.scrollIntoView({ block: "start", behavior: "smooth" });
       });
     } catch (e) {
-      err((e as Error).message);
+      if (e instanceof ApiError && e.code === "HIGH_LOAD")
+        setHighLoad(e.message);
+      else err((e as Error).message);
     } finally {
       wait(false);
     }
@@ -500,16 +512,20 @@ export default function Showcase({ p }: { p: Full }) {
       original={source}
     />
   );
-  if (!active)
+  if (!active || paused)
     return (
       <section className="panel recorded">
+        {banner}
         <h2>Project walkthrough</h2>
-        <p>
-          {p.live
-            ? "Live runs are unavailable here."
-            : "This project is presented as a walkthrough."}
+        <p role="status">
+          {paused && p.live
+            ? highLoad ||
+              "Live runs and model downloads are temporarily paused. You can still view saved outputs and read the code. Please check back in a few minutes."
+            : p.live
+              ? "Live runs are unavailable here."
+              : "This project is presented as a walkthrough."}
         </p>
-        {example.length > 0 && stage}
+        {(items || example.length > 0) && stage}
         <div className="how">
           {p.files
             .flatMap((f) => f.cells?.filter((c) => c.kind === "markdown") || [])
@@ -758,6 +774,7 @@ export default function Showcase({ p }: { p: Full }) {
         run();
       }}
     >
+      {banner}
       {needsModelDownload && (
         <div className="model-banner" role="region" aria-label="Model download">
           <div className="model-banner-info">

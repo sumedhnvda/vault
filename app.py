@@ -1,6 +1,7 @@
 import atexit
 import base64
 import copy
+import gzip
 import hashlib
 import json
 import os
@@ -190,6 +191,7 @@ def clear_all_caches():
         _PENDING_RUNS.clear()
     if hasattr(users, "clear_cache"):
         users.clear_cache()
+    users.guard.invalidate()
     demo.clear_caches()
 
 
@@ -332,7 +334,7 @@ def init():
     db().executescript("""
     create table if not exists projects (id text primary key, created real, published integer, meta text, files text, owner_uid text not null default 'local-admin');
     create table if not exists images (pid text references projects on delete cascade, idx integer, image blob, primary key(pid,idx));
-    create table if not exists settings (key text primary key);
+    create table if not exists settings (key text primary key, value text);
     create index if not exists idx_projects_pub_created on projects(published, created desc);
     """)
     with db():
@@ -350,7 +352,11 @@ def init():
         db().execute(
             "create index if not exists idx_projects_owner on projects(owner_uid)"
         )
-        db().execute("insert or ignore into settings values ('initialized')")
+        if "value" not in {
+            row[1] for row in db().execute("pragma table_info(settings)")
+        }:
+            db().execute("alter table settings add column value text")
+        db().execute("insert or ignore into settings(key) values ('initialized')")
 
 
 with app.app_context():
@@ -382,6 +388,22 @@ def guard():
         ):
             abort(401)
 
+    if (
+        request.endpoint in ("run_demo", "download_models")
+        and request.method == "POST"
+        and session.get("is_owner") is not True
+        and traffic_state()["pauseLiveRuns"]
+    ):
+        raise auth.HighLoad(
+            "Our demo runner is under high load right now. You can still browse projects, "
+            "view saved outputs, and read the code — please try running again in a few minutes."
+        )
+
+
+@app.errorhandler(auth.HighLoad)
+def high_load(error):
+    return {"error": str(error), "code": "HIGH_LOAD"}, 503
+
 
 @app.after_request
 def headers(response):
@@ -401,6 +423,27 @@ def headers(response):
     )
     if request.path.startswith("/api/") and "Cache-Control" not in response.headers:
         response.headers["Cache-Control"] = "no-store"
+    if (
+        response.status_code == 200
+        and (response.content_length or 0) > 1024
+        and "Content-Encoding" not in response.headers
+        and (
+            response.mimetype.startswith("text/")
+            or response.mimetype
+            in ("application/json", "application/javascript", "image/svg+xml")
+        )
+    ):
+        response.vary.add("Accept-Encoding")
+        # A weak validator can be shared by the identity and gzip representations.
+        etag, _ = response.get_etag()
+        if etag:
+            response.set_etag(etag, weak=True)
+        if request.method != "HEAD" and request.accept_encodings["gzip"] > 0:
+            response.direct_passthrough = False
+            response.set_data(
+                gzip.compress(response.get_data(), compresslevel=4, mtime=0)
+            )
+            response.headers["Content-Encoding"] = "gzip"
     return response
 
 
@@ -448,9 +491,39 @@ def start_session(user, *, owner):
     session.permanent = True
 
 
+def traffic_state():
+    try:
+        return users.guard.get()
+    except auth.GUARD_STORAGE_ERRORS:
+        # Preserve browsing when guard storage is busy. Never fabricate
+        # counter values for the owner console or a credit reservation.
+        return (
+            auth.PlatformGuard.defaults
+            | auth.global_caps()
+            | dict.fromkeys(auth.PlatformGuard.flags, True)
+        )
+
+
+def active_notice(state):
+    return (
+        state["notice"] if any(state[key] for key in auth.PlatformGuard.flags) else ""
+    )
+
+
+def public_traffic():
+    state = traffic_state()
+    return {
+        "notice": active_notice(state),
+        "pauseLiveRuns": state["pauseLiveRuns"] and session.get("is_owner") is not True,
+    }
+
+
 @app.get("/api/config")
 def config():
+    state = traffic_state()
     return {
+        "pauseSignups": state["pauseSignups"],
+        "notice": active_notice(state),
         "firebase": FIREBASE,
         "googleAuth": bool(FIREBASE),
         "emailAuth": bool(FIREBASE),
@@ -466,7 +539,7 @@ def firebase_login():
     if not isinstance(request.json, dict):
         abort(400)
     identity = auth.verify(request.json.get("idToken"), FIREBASE)
-    owner = identity.pop("isOwner") is True
+    owner = identity["isOwner"] is True
     user = users.sign_in(identity)
     _invalidate_caches()
     # Only the newly verified identity can grant ownership. A stored Pro plan cannot.
@@ -493,6 +566,16 @@ def account(user):
     has_key = bool(designer.key(DATA))
     plan = free_plan()
     remaining = max(0, plan["freeAiSetups"] - user["freeAiSetupsUsed"])
+    state = traffic_state()
+    reason = ""
+    if not pro:
+        if (
+            state["pauseFreeAi"]
+            or state["globalFreeAiSetupsUsed"] >= state["globalFreeAiSetupsCap"]
+        ):
+            reason = "high_load"
+        elif user.get("emailVerified") is not True:
+            reason = "unverified_email"
     return {
         **plan,
         "isOwner": session.get("is_owner") is True,
@@ -503,7 +586,11 @@ def account(user):
         "projectCount": project_count(user["uid"]),
         "projectLimit": None if pro else plan["freeProjectLimit"],
         "hasServerGemini": pro and has_key,
-        "freeAiSetupAvailable": not pro and has_key and remaining > 0,
+        "freeAiSetupAvailable": not pro and has_key and remaining > 0 and not reason,
+        "freeAiPausedReason": reason,
+        "freeCoversPaused": state["globalFreeCoversUsed"]
+        >= state["globalFreeCoversCap"],
+        "notice": active_notice(state),
     }
 
 
@@ -524,6 +611,12 @@ def require_owner():
         abort(401)
     if session.get("is_owner") is not True:
         abort(403)
+
+
+@app.patch("/api/owner/guard")
+def update_guard():
+    # The owner prefix and X-Vault header are checked in before_request.
+    return {"guard": users.guard.update(request.get_json(silent=True))}
 
 
 @app.patch("/api/owner/users/<uid>")
@@ -652,6 +745,7 @@ def overview():
         **free_plan(),
     }
     return {
+        "guard": users.guard.get(),
         "stats": stats,
         "users": records,
         "projects": projects,
@@ -817,6 +911,7 @@ def projects():
             projects=project_list(user, mine=True),
         )
     return {
+        **public_traffic(),
         "admin": session.get("is_owner") is True,
         "signedIn": bool(session.get("uid")),
         "projects": project_list(),
@@ -825,12 +920,14 @@ def projects():
 
 @app.get("/api/vaults/<handle>")
 def vault(handle):
+    traffic = public_traffic()
     ck = (str(DATA), _db_sig(), handle)
     with _CACHE_LOCK:
         cached = _VAULT_CACHE.get(ck)
         if cached is not None and cached["expires"] > time.time():
             _VAULT_CACHE.move_to_end(ck)
             return {
+                **traffic,
                 "owner": dict(cached["owner"]),
                 "projects": [dict(p) for p in cached["projects"]],
             }
@@ -846,6 +943,7 @@ def vault(handle):
         while len(_VAULT_CACHE) > _VAULT_MAX:
             _VAULT_CACHE.popitem(last=False)
     return {
+        **traffic,
         "owner": dict(payload["owner"]),
         "projects": [dict(p) for p in payload["projects"]],
     }
@@ -901,7 +999,7 @@ def upload():
     wants_design = request.form.get("design", "yes") != "no"
     cover_allowed = True
     hosted_free = wants_design and not token and user["plan"] == "free"
-    if hosted_free:
+    if hosted_free and user.get("emailVerified") is True:
         server_token = designer.key(DATA)
         if server_token:
             plan = free_plan()
@@ -950,6 +1048,10 @@ def upload():
             if not meta.get("cover"):
                 if (
                     demo.available()
+                    and (
+                        session.get("is_owner") is True
+                        or not traffic_state()["pauseLiveRuns"]
+                    )
                     and not spec.get("media")
                     and not spec.get("missingModels")
                 ):
@@ -1074,6 +1176,7 @@ def detail(pid):
             _record_stat("views", pid)
         return dict(
             meta,
+            **public_traffic(),
             id=pid,
             created=created,
             published=bool(pub),
@@ -1340,7 +1443,11 @@ def site(path=""):
     if path.startswith("api/"):
         abort(404)
     if path.startswith("assets/") or path == "vault.svg":
-        return send_from_directory(ROOT / "dist", path)
+        response = send_from_directory(ROOT / "dist", path)
+        if re.fullmatch(r"assets/[^/]+-[A-Za-z0-9_-]{8,}\.[a-zA-Z0-9]+", path):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            response.vary.add("Accept-Encoding")
+        return response
     return send_from_directory(ROOT / "dist", "index.html")
 
 

@@ -286,7 +286,7 @@ export default function Reader({
       <div className="modes row">
         <button aria-pressed={!source} onClick={() => toggle(false)}>
           <CirclePlay />
-          {p.live && p.available ? "Try it" : "Showcase"}
+          {p.live && p.available && !p.pauseLiveRuns ? "Try it" : "Showcase"}
         </button>
         <button aria-pressed={source} onClick={() => toggle(true)}>
           <CodeXml />

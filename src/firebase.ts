@@ -7,12 +7,15 @@ export type Config = {
   googleAuth: boolean;
   emailAuth: boolean;
   adminKeyLogin: boolean;
+  pauseSignups: boolean;
+  notice: string;
   freeProjectLimit: number;
   landingUrl: string;
 };
 
 let configuration: Promise<Config> | undefined;
-export function config(): Promise<Config> {
+export function config(refresh = false): Promise<Config> {
+  if (refresh) configuration = undefined;
   return (configuration ??= api("config").catch((error) => {
     configuration = undefined;
     throw error;
@@ -42,11 +45,24 @@ function client() {
 }
 
 // Vault uses its own HttpOnly session once this short-lived credential is exchanged.
-async function token(credential: UserCredential, name?: string) {
+async function token(
+  credential: UserCredential,
+  name?: string,
+  onVerification?: (sent: boolean) => void,
+) {
   const { auth, sdk } = await client();
   try {
     if (name)
       await sdk.updateProfile(credential.user, { displayName: name.trim() });
+    if (onVerification && !credential.user.emailVerified) {
+      try {
+        await sdk.sendEmailVerification(credential.user);
+        onVerification(true);
+      } catch {
+        // Email delivery is optional and must never block a valid login.
+        onVerification(false);
+      }
+    }
     return await credential.user.getIdToken(!!name);
   } finally {
     await sdk.signOut(auth);
@@ -82,10 +98,16 @@ export async function redirectToken() {
   return token(result);
 }
 
-export async function signInWithEmail(email: string, password: string) {
+export async function signInWithEmail(
+  email: string,
+  password: string,
+  onVerification?: (sent: boolean) => void,
+) {
   const { auth, sdk } = await client();
   return token(
     await sdk.signInWithEmailAndPassword(auth, email.trim(), password),
+    undefined,
+    onVerification,
   );
 }
 
@@ -93,10 +115,12 @@ export async function signUpWithEmail(
   email: string,
   password: string,
   name: string,
+  onVerification?: (sent: boolean) => void,
 ) {
   const { auth, sdk } = await client();
   return token(
     await sdk.createUserWithEmailAndPassword(auth, email.trim(), password),
     name,
+    onVerification,
   );
 }

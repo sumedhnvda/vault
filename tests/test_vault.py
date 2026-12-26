@@ -28,6 +28,7 @@ def client():
 
     app.testing = True
     with app.app_context(), db():
+        db().execute("delete from settings where key='guard'")
         db().execute("delete from projects")
         db().execute("delete from handles where uid != 'local-admin'")
         db().execute("delete from users where uid != 'local-admin'")
@@ -580,7 +581,7 @@ def firebase(client, monkeypatch):
 
     monkeypatch.setattr(auth.id_token, "verify_firebase_token", verify)
 
-    def sign_in(uid, email=None, provider="google.com", verified=True):
+    def sign_in(uid, email=None, provider="google.com", verified=True, expected=200):
         tokens[uid] = {
             "sub": uid,
             "email": email or f"{uid}@example.org",
@@ -590,8 +591,8 @@ def firebase(client, monkeypatch):
         }
         c = app.test_client()
         result = c.post("/api/auth/firebase", headers=headers, json={"idToken": uid})
-        assert result.status_code == 200
-        return c
+        assert result.status_code == expected
+        return c if expected == 200 else result
 
     return sign_in
 
@@ -870,6 +871,8 @@ def test_legacy_owner_migration(tmp_path, monkeypatch):
         db().execute(
             "create table projects(id text primary key,created real,published integer,meta text,files text)"
         )
+        db().execute("create table settings(key text primary key)")
+        db().execute("insert into settings values ('initialized')")
         db().execute("insert into projects values('old',1,1,'{}','[]')")
         server.init()
         server.init()
@@ -954,8 +957,9 @@ def test_form_endpoint_respects_known_models(client):
 
 
 def test_firestore_users_ttl_cache_invalidation(monkeypatch):
-    import auth
     from google.cloud import firestore
+
+    import auth
 
     class FakeSnap:
         def __init__(self, doc_id, data):
@@ -1000,12 +1004,20 @@ def test_firestore_users_ttl_cache_invalidation(monkeypatch):
             counter = self._counter
             return Doc(key)
 
+    platform_db = {}
+
     class FakeClient:
+        def collection(self, key):
+            assert key == "platform"
+            reads[key] = 0
+            return FakeCollection(platform_db, key)
+
         def transaction(self):
             return self
 
         def set(self, doc, value):
-            users_db[doc.id] = dict(value)
+            target = platform_db if doc.id == "guard" else users_db
+            target[doc.id] = dict(value)
 
         def get_all(self, docs):
             assert len(docs) <= 100
@@ -1033,7 +1045,10 @@ def test_firestore_users_ttl_cache_invalidation(monkeypatch):
 
     # Simulate committed transactions and verify both profile and directory invalidation.
     monkeypatch.setattr(firestore, "transactional", lambda fn: fn)
-    updated.update(plan="free", freeSetupUsed=True)
+    store.guard = auth.PlatformGuard(client=store.client)
+    assert store.guard.get()["globalFreeAiSetupsUsed"] == 0
+    assert store.guard.get()["pauseFreeAi"] is False and reads["platform"] == 1
+    updated.update(plan="free", freeSetupUsed=True, emailVerified=True)
     users_db.update(
         {f"p{i}": dict(updated, uid=f"p{i}", handle=f"user-{i}") for i in range(1001)}
     )
@@ -1045,6 +1060,12 @@ def test_firestore_users_ttl_cache_invalidation(monkeypatch):
     assert store.list_all()[0]["plan"] == "free"
     assert reads["streams"] == 1
     assert store.claim_free_ai("u1", 3, 1) == (True, False)
+    assert store.guard.get()["globalFreeAiSetupsUsed"] == 1
+    store.guard.update({"pauseFreeAi": True})
+    assert store.guard.get()["pauseFreeAi"] is True
+    assert store.claim_free_ai("u1", 3, 1) == (False, False)
+    store.guard.update({"resetGlobalAiCounters": True, "pauseFreeAi": False})
+    assert platform_db["guard"]["globalFreeAiSetupsUsed"] == 0
     assert store.list_all()[0]["freeAiSetupsUsed"] == 2 and reads["streams"] == 2
     assert store.get("u1")["freeCoversUsed"] == 1
     store.admin_update("u1", {"plan": "pro", "resetAiCredits": True})
@@ -1187,6 +1208,7 @@ def test_owner_console_and_moderation(client, firebase, monkeypatch):
 
 def test_concurrent_ai_claims_and_migration(firebase):
     from concurrent.futures import ThreadPoolExecutor
+
     import app as server
     import auth
 
@@ -1213,6 +1235,7 @@ def test_concurrent_ai_claims_and_migration(firebase):
             "email": "",
             "photo": "",
             "freeSetupUsed": True,
+            "emailVerified": True,
             "freeAiSetupsUsed": 2,
         }
         with db():
@@ -1293,6 +1316,7 @@ def test_free_plan_overrides(firebase, monkeypatch):
 
 def test_hosting_expiry_and_extension_with_warm_caches(client, firebase, monkeypatch):
     from types import SimpleNamespace
+
     import app as server
 
     creator = firebase("window")
@@ -1369,3 +1393,340 @@ def test_sample_and_cover_share_one_image_attempt(firebase, monkeypatch):
         assert upload(creator, "image.py", b"print(0)").status_code == 201
     assert attempts == ["sample"]
     assert creator.get("/api/me").json["freeCoversRemaining"] == 0
+
+
+def set_guard(owner, **changes):
+    result = owner.patch("/api/owner/guard", headers=headers, json=changes)
+    assert result.status_code == 200
+    return result.json["guard"]
+
+
+def test_guard_owner_validation_and_signup_pause(client, firebase):
+    visitor = app.test_client()
+    member = firebase("member")
+    route = "/api/owner/guard"
+    changes = {"pauseSignups": True}
+    for browser, status in ((visitor, 401), (member, 403)):
+        assert browser.patch(route, headers=headers, json=changes).status_code == status
+    assert client.patch(route, json=changes).status_code == 403
+    for invalid in (
+        [],
+        {},
+        {"pauseSignups": 1},
+        {"pauseFreeAi": "false"},
+        {"pauseLiveRuns": None},
+        {"notice": 1},
+        {"notice": "x" * 241},
+        {"notice": "line\nbreak"},
+        {"resetGlobalAiCounters": 0},
+        {"globalFreeAiSetupsUsed": 0},
+        {"pauseSignups": True, "other": True},
+    ):
+        assert client.patch(route, headers=headers, json=invalid).status_code == 400
+    assert not visitor.get("/api/config").json["pauseSignups"]
+    notice = "Please check back shortly."
+    set_guard(client, notice=notice)
+    assert not visitor.get("/api/config").json["notice"]
+    guard = set_guard(client, **changes)
+    assert guard == client.get("/api/owner/overview").json["guard"]
+    assert guard["globalFreeAiSetupsCap"] == 500 and guard["globalFreeCoversCap"] == 100
+    config = visitor.get("/api/config").json
+    assert config["pauseSignups"] and config["notice"] == notice
+    assert "globalFreeAiSetupsUsed" not in config
+    blocked = firebase("new", expected=503)
+    assert blocked.json == {
+        "error": "Vault is experiencing high demand right now. New signups are temporarily paused while we scale capacity — please check back shortly.",
+        "code": "HIGH_LOAD",
+    }
+    firebase("fake", "owner@example.org", verified=False, expected=503)
+    assert firebase("real", "owner@example.org").get("/api/me").json["isOwner"]
+    assert firebase("member").get("/api/me").status_code == 200
+    assert visitor.get("/@member").status_code == 200
+    assert visitor.get("/api/vaults/member").json["owner"]["handle"] == "member"
+    assert client.get("/api/owner/overview").json["stats"]["totalUsers"] == 3
+    set_guard(client, pauseSignups=False, notice="")
+    assert firebase("new").get("/api/me").status_code == 200
+
+
+def test_live_pause_keeps_saved_outputs_and_owner_runs(client, firebase, monkeypatch):
+    import app as server
+
+    member = firebase("creator")
+    visitor = app.test_client()
+    notebook = {
+        "cells": [
+            {
+                "cell_type": "code",
+                "source": "print(7)",
+                "outputs": [{"output_type": "stream", "text": "7"}],
+            }
+        ]
+    }
+    path = (
+        "/api/projects/"
+        + upload(member, "demo.ipynb", json.dumps(notebook).encode()).json["id"]
+    )
+    member.patch(path, headers=headers, json={"published": True})
+    assert not visitor.get(path).json["pauseLiveRuns"]
+    assert visitor.get("/api/vaults/creator").json["projects"]
+    monkeypatch.setattr(server.demo, "run", lambda *a, **kw: [{"text": "7"}])
+    set_guard(client, pauseLiveRuns=True, notice="More capacity soon.")
+    for browser in (visitor, member):
+        for suffix in ("/run", "/models/download"):
+            result = browser.post(path + suffix, headers=headers)
+            assert result.status_code == 503 and result.json == {
+                "code": "HIGH_LOAD",
+                "error": "Our demo runner is under high load right now. You can still browse projects, view saved outputs, and read the code — please try running again in a few minutes.",
+            }
+    project = visitor.get(path).json
+    assert project["notice"] == "More capacity soon." and project["pauseLiveRuns"]
+    cell = project["files"][0]["cells"][0]
+    assert cell["source"] == "print(7)" and cell["outputs"][0]["text"] == "7"
+    assert visitor.get("/api/vaults/creator").json["projects"]
+    assert not client.get(path).json["pauseLiveRuns"]
+    for suffix in ("/run", "/models/download"):
+        assert client.post(path + suffix, headers=headers).status_code == 200
+    set_guard(client, pauseLiveRuns=False)
+    assert visitor.post(path + "/run", headers=headers).status_code == 200
+
+
+def test_verified_email_and_global_ai_budget(client, firebase, monkeypatch):
+    import app as server
+
+    monkeypatch.setenv("GEMINI_API_KEY", "hosted")
+    monkeypatch.setenv("VAULT_GLOBAL_FREE_AI_SETUPS", "2")
+    monkeypatch.setenv("VAULT_GLOBAL_FREE_AI_COVERS", "1")
+    monkeypatch.setattr(server.demo, "available", lambda: False)
+    calls = []
+
+    def design(key, files, meta, spec):
+        calls.append(("design", key))
+        return {"entry": spec["entry"], "suggested": {"coverPrompt": "cover"}}
+
+    def cover(key, prompt, photo):
+        calls.append(("cover", key))
+        raise ImportProblem("Attempt counted")
+
+    monkeypatch.setattr(server.designer, "generate", design)
+    monkeypatch.setattr(server.designer, "generate_image", cover)
+    personal = "personal" * 4
+
+    def own_key(browser):
+        assert (
+            browser.post(
+                "/api/import",
+                headers={**headers, "X-Gemini-Key": personal},
+                data={"files": (io.BytesIO(b"print(1)"), "demo.py")},
+            ).status_code
+            == 201
+        )
+        assert calls[-2:] == [("design", personal), ("cover", personal)]
+
+    member = firebase("member", provider="password", verified=False)
+    assert (
+        member.patch(
+            "/api/me", headers=headers, json={"emailVerified": True}
+        ).status_code
+        == 400
+    )
+    info = member.get("/api/me").json
+    assert (
+        not info["freeAiSetupAvailable"]
+        and info["freeAiPausedReason"] == "unverified_email"
+    )
+    assert not info["user"]["emailVerified"]
+    assert upload(member, "test.py", b"print(1)").status_code == 201
+    with app.app_context():
+        assert server.users.claim_free_ai("member", 3, 1) == (False, False)
+    assert not calls
+    own_key(member)
+    assert member.get("/api/me").json["freeAiSetupsRemaining"] == 3
+    verified = firebase("member", provider="password", verified=True)
+    assert verified.get("/api/me").json["freeAiSetupAvailable"]
+    assert upload(verified, "test.py", b"print(1)").status_code == 201
+    assert calls[-2:] == [("design", "hosted"), ("cover", "hosted")]
+    assert (
+        not firebase("member", provider="password", verified=False)
+        .get("/api/me")
+        .json["freeAiSetupAvailable"]
+    )
+    other = firebase("other")
+    assert other.get("/api/me").json["freeCoversPaused"]
+    assert upload(other, "test.py", b"print(1)").status_code == 201
+    assert calls[-1] == ("design", "hosted") and len(calls) == 5
+    for key in ("cap", "pauseFreeAi"):
+        if key == "pauseFreeAi":
+            state = set_guard(client, resetGlobalAiCounters=False)
+            assert (state["globalFreeAiSetupsUsed"], state["globalFreeCoversUsed"]) == (
+                2,
+                1,
+            )
+            state = set_guard(client, pauseFreeAi=True, resetGlobalAiCounters=True)
+            assert state["globalFreeAiSetupsUsed"] == state["globalFreeCoversUsed"] == 0
+        browser = firebase(key)
+        info = browser.get("/api/projects?mine=1").json
+        assert (
+            not info["freeAiSetupAvailable"]
+            and info["freeAiPausedReason"] == "high_load"
+        )
+        before = len(calls)
+        response = upload(browser, "demo.py", b"print(2)")
+        assert response.status_code == 201 and len(calls) == before
+        assert "design" not in browser.get("/api/projects/" + response.json["id"]).json
+        own_key(browser)
+        assert browser.get("/api/me").json["freeAiSetupsRemaining"] == 3
+    set_guard(client, pauseFreeAi=False)
+    assert browser.get("/api/me").json["freeAiSetupAvailable"]
+    monkeypatch.setenv("VAULT_GLOBAL_FREE_AI_SETUPS", "0")
+    assert not browser.get("/api/me").json["freeAiSetupAvailable"]
+    assert upload(browser, "demo.py", b"print(3)").status_code == 201
+    assert calls[-1] == ("cover", personal)
+
+
+def test_global_claims_concurrent_across_users(client, firebase, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import app as server
+    import auth
+
+    monkeypatch.setenv("VAULT_GLOBAL_FREE_AI_SETUPS", "5")
+    monkeypatch.setenv("VAULT_GLOBAL_FREE_AI_COVERS", "2")
+    uids = [f"creator-{i}" for i in range(20)]
+    for uid in uids:
+        firebase(uid)
+    with app.app_context():
+        second = auth.SQLiteUsers(db)
+        assert second.guard.get()["globalFreeAiSetupsUsed"] == 0
+
+    def claim(uid):
+        with app.app_context():
+            return server.users.claim_free_ai(uid, 3, 1)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(claim, uids))
+    assert results.count((True, True)) == 2
+    assert results.count((True, False)) == 3
+    assert results.count((False, False)) == 15
+    with app.app_context():
+        assert second.claim_free_ai(uids[-1], 3, 1) == (False, False)
+        assert second.guard.get()["globalFreeAiSetupsUsed"] == 0
+        now = auth.time.monotonic()
+        monkeypatch.setattr(auth.time, "monotonic", lambda: now + 15)
+        assert second.guard.get()["globalFreeAiSetupsUsed"] == 5
+    info = client.get("/api/owner/overview").json
+    assert (
+        info["stats"]["totalFreeAiSetupsUsed"]
+        == info["guard"]["globalFreeAiSetupsUsed"]
+        == 5
+    )
+    assert (
+        info["stats"]["totalFreeCoversUsed"]
+        == info["guard"]["globalFreeCoversUsed"]
+        == 2
+    )
+
+
+def test_gzip_and_immutable_assets(client, tmp_path, monkeypatch):
+    import gzip
+
+    import app as server
+
+    assets = tmp_path / "dist" / "assets"
+    assets.mkdir(parents=True)
+    monkeypatch.setattr(server, "ROOT", tmp_path)
+    compressed = {"Accept-Encoding": "br, gzip"}
+    for name in (
+        "main-aB12cD34.js",
+        "style-12345678.css",
+        "font-12345678.woff2",
+        "test-12345678.webp",
+        "test-12345678.png",
+        "small-12345678.js",
+    ):
+        raw = b"x" * (1024 if name.startswith("small") else 2048)
+        (assets / name).write_bytes(raw)
+        path = "/assets/" + name
+        response = client.get(path, headers=compressed)
+        assert (
+            response.headers["Cache-Control"] == "public, max-age=31536000, immutable"
+        )
+        if name.startswith(("main", "style")):
+            assert response.headers["Content-Encoding"] == "gzip"
+            assert gzip.decompress(response.data) == raw
+            assert response.content_length == len(response.data)
+            assert "Accept-Encoding" in response.vary
+            assert (
+                client.get(path, headers={"Accept-Encoding": "gzip;q=0, br"}).data
+                == raw
+            )
+            assert (
+                client.get(path, headers={**compressed, "Range": "bytes=0-19"}).data
+                == raw[:20]
+            )
+        else:
+            assert "Content-Encoding" not in response.headers and response.data == raw
+    assert "immutable" not in client.get("/assets/missing-12345678.js").headers.get(
+        "Cache-Control", ""
+    )
+    project = upload(client, "demo.py", b"print(1)\n#" + b"x" * 2000)
+    path = "/api/projects/" + project.json["id"]
+    response = client.get(path, headers=compressed)
+    assert response.headers["Cache-Control"] == "no-store"
+    assert "Accept-Encoding" in response.vary
+    assert gzip.decompress(response.data) == client.get(path).data
+
+
+def test_guard_contention_preserves_draft_and_skips_ai(firebase, monkeypatch):
+    from google.api_core.exceptions import Aborted, ServiceUnavailable
+
+    import app as server
+
+    creator = firebase("contended")
+    monkeypatch.setenv("GEMINI_API_KEY", "hosted")
+    monkeypatch.setattr(
+        server.designer, "generate", lambda *args: pytest.fail("Paid call")
+    )
+
+    def contention(*args):
+        raise ValueError("Failed to commit transaction") from Aborted("Busy")
+
+    def unavailable():
+        raise ServiceUnavailable("Busy")
+
+    monkeypatch.setattr(server.users, "_update", contention)
+    monkeypatch.setattr(server.users.guard, "get", unavailable)
+    draft = upload(creator, "demo.py", b"print(5)")
+    assert draft.status_code == 201
+    path = "/api/projects/" + draft.json["id"]
+    assert creator.get(path).json["files"][0]["text"] == "print(5)"
+    assert creator.get("/api/me").json["freeAiPausedReason"] == "high_load"
+    assert (
+        creator.patch(path, headers=headers, json={"published": True}).status_code
+        == 200
+    )
+    visitor = app.test_client()
+    assert visitor.get(path).json["pauseLiveRuns"]
+    assert (
+        visitor.get("/api/vaults/contended").json["projects"][0]["id"]
+        == draft.json["id"]
+    )
+    assert visitor.post(path + "/run", headers=headers).status_code == 503
+
+
+def test_failed_user_debit_rolls_back_global_claim(firebase):
+    import sqlite3
+
+    import app as server
+
+    firebase("rollback")
+    with app.app_context():
+        db().execute("""
+            create temp trigger reject_debit before update on users
+            begin select raise(abort, 'simulated write failure'); end
+        """)
+        with pytest.raises(sqlite3.IntegrityError, match="simulated write failure"):
+            server.users.claim_free_ai("rollback", 3, 1)
+        server.clear_all_caches()
+        state = server.users.guard.get()
+        assert state["globalFreeAiSetupsUsed"] == state["globalFreeCoversUsed"] == 0
+        assert server.users.get("rollback")["freeAiSetupsUsed"] == 0

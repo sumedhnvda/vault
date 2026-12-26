@@ -383,6 +383,7 @@ def test_prop_firebase_verify_sanitization_and_owner_gate(
             out = auth.verify("tok", {"projectId": "p"})
             assert out["plan"] == ("pro" if verified else "free")
             assert out["isOwner"] is verified
+            assert out["emailVerified"] is verified
             assert len(out["name"]) <= 80 and out["name"].isprintable()
             assert out["photo"] == "" or out["photo"].startswith("https://")
     finally:
@@ -476,6 +477,8 @@ def test_prop_stage_files_permissions_and_isolation(subdir, fname, payload):
     attempts=st.integers(min_value=1, max_value=20),
 )
 def test_prop_rate_limiter_exact_quota(limit, attempts):
+    from werkzeug.exceptions import TooManyRequests
+
     import app as server
 
     orig = server.app.testing
@@ -489,8 +492,7 @@ def test_prop_rate_limiter_exact_quota(limit, attempts):
             try:
                 server._rate_limit("prop", "k1", limit, 60)
                 accepted += 1
-            except Exception as exc:
-                assert getattr(exc, "code", None) == 429
+            except TooManyRequests:
                 rejected += 1
         assert accepted == min(limit, attempts)
         assert rejected == max(0, attempts - limit)
@@ -546,3 +548,58 @@ def test_prop_web_config_never_leaks_private_fields(extra_keys):
         finally:
             if orig is not None:
                 __import__("os").environ["FIREBASE_WEB_CONFIG"] = orig
+
+
+@settings(max_examples=65)
+@given(
+    setup_cap=st.integers(0, 6),
+    cover_cap=st.integers(0, 4),
+    steps=st.lists(
+        st.tuples(st.integers(0, 2), st.booleans(), st.booleans(), st.booleans()),
+        min_size=1,
+        max_size=18,
+    ),
+)
+def test_prop_global_reservations_follow_verified_user_and_budget(
+    setup_cap, cover_cap, steps
+):
+    """Exercise real SQLite transactions over arbitrary logins, pauses and cover requests."""
+    import sqlite3
+    from contextlib import closing
+
+    import auth
+
+    with (
+        closing(sqlite3.connect(":memory:")) as conn,
+        pytest.MonkeyPatch.context() as env,
+    ):
+        env.setenv("VAULT_GLOBAL_FREE_AI_SETUPS", str(setup_cap))
+        env.setenv("VAULT_GLOBAL_FREE_AI_COVERS", str(cover_cap))
+        conn.execute("create table settings(key text primary key, value text)")
+        users = auth.SQLiteUsers(lambda: conn)
+        setups = [0] * 3
+        covers = [0] * 3
+        for i, verified, paused, want_cover in steps:
+            uid = "creator" + str(i)
+            users.sign_in(
+                {
+                    "uid": uid,
+                    "name": uid,
+                    "email": uid + "@example.org",
+                    "plan": "free",
+                    "emailVerified": verified,
+                }
+            )
+            users.guard.update({"pauseFreeAi": paused})
+            allowed = (
+                verified and not paused and setups[i] < 3 and sum(setups) < setup_cap
+            )
+            image = allowed and want_cover and not covers[i] and sum(covers) < cover_cap
+            assert users.claim_free_ai(uid, 3, 1, want_cover) == (allowed, image)
+            setups[i] += int(allowed)
+            covers[i] += int(image)
+            state = users.guard.get()
+            assert state["globalFreeAiSetupsUsed"] == sum(setups) <= setup_cap
+            assert state["globalFreeCoversUsed"] == sum(covers) <= cover_cap
+            assert users.get(uid)["freeAiSetupsUsed"] == setups[i]
+            assert users.get(uid)["freeCoversUsed"] == covers[i]

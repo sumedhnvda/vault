@@ -206,6 +206,9 @@ try {
   await click("Back to editor");
   await click("Publish project");
 
+  await role("heading", "Customer Segmentation").waitFor();
+  const notebookUrl = page.url();
+
   // Drag-and-drop single Python script
   await link("Studio");
   await click("Import project");
@@ -310,6 +313,15 @@ try {
   await click("Create account");
   await page.getByText("Free · 0/3 projects", { exact: true }).waitFor();
   assert.ok(authCalls.includes("signUp") && authCalls.includes("update"));
+  assert.ok(authCalls.includes("sendOobCode"));
+  await page.getByText(/verify your email and sign in again/).waitFor();
+  await click("Import project");
+  await page
+    .locator("dialog")
+    .getByText(/verify your email/)
+    .waitFor();
+  assert.equal(await page.locator("dialog input[type=checkbox]").count(), 0);
+  await click("Close dialog");
   assert.equal(await page.locator(".item").count(), 0);
   await click("Edit profile");
   await page.getByLabel("Handle", { exact: true }).fill("maker-lab");
@@ -454,6 +466,64 @@ try {
   assert.deepEqual(await goal("Users"), [2, 1000]);
   assert.deepEqual(await goal("Projects"), [5, 3000]);
   assert.equal(await page.locator(".metric").count(), 6);
+  await role("heading", "Traffic & Cost Guard").waitFor();
+  assert.deepEqual(await goal("UI setups"), [0, 500]);
+  assert.deepEqual(await goal("covers"), [0, 100]);
+  const notice = "Thanks for your patience while we add capacity.";
+  await page.getByLabel("Banner message").fill(notice);
+  await click("Save");
+  const toggleGuard = async (name, checked) => {
+    const button = role("switch", name);
+    await button.click();
+    await page.getByRole("switch", { name, checked }).waitFor();
+  };
+  // A visitor already on the demo sees a calm message after a pause.
+  await visitor.goto(notebookUrl);
+  const runDemo = visitor.getByRole("button", { name: "Run demo" });
+  await runDemo.waitFor();
+  await toggleGuard("Pause heavy live runs", true);
+  await runDemo.click();
+  await visitor.getByText(/demo runner is under high load/).waitFor();
+  await visitor.reload();
+  await visitor.getByText(notice).waitFor();
+  await visitor
+    .getByText(/Live runs and model downloads are temporarily paused/)
+    .waitFor();
+  await visitor.getByText("Saved example", { exact: true }).waitFor();
+  await visitor.getByRole("button", { name: "View code" }).click();
+  await visitor.locator(".code").waitFor();
+  await toggleGuard("Pause new signups", true);
+  await toggleGuard("Pause free hosted AI", true);
+  await visitor.goto(url + "/@maker-lab");
+  await visitor.getByText(notice).waitFor();
+  await visitor.getByRole("link", { name: "Studio project" }).waitFor();
+  assert.equal(await visitor.getByText("Try demo").count(), 0);
+  await visitor.goto(url + "/studio");
+  await visitor.getByText(/Existing members can still sign in/).waitFor();
+  assert.ok(
+    await visitor
+      .getByRole("button", { name: "Sign in", exact: true })
+      .isEnabled(),
+  );
+  assert.ok(
+    await visitor.getByRole("button", { name: /New to Vault/ }).isDisabled(),
+  );
+  const authResponse = await visitor.request.post(url + "/api/auth/firebase", {
+    headers: { "X-Vault": "1" },
+    data: { idToken: loginToken },
+  });
+  assert.equal(authResponse.status(), 200);
+  await visitor.reload();
+  await visitor.getByText(/Free hosted AI is temporarily paused/).waitFor();
+  await page.reload();
+  await role("heading", "Traffic & Cost Guard").waitFor();
+  assert.equal(await page.getByLabel("Banner message").inputValue(), notice);
+  await toggleGuard("Pause new signups", false);
+  await toggleGuard("Pause heavy live runs", false);
+  await toggleGuard("Pause free hosted AI", false);
+  await visitor.goto(notebookUrl);
+  await runDemo.waitFor();
+  assert.equal(await visitor.getByText(notice).count(), 0);
   async function checkConsoleWidths() {
     for (const width of [320, 390, 768, 1024, 1440]) {
       await page.setViewportSize({ width, height: 900 });
@@ -528,7 +598,7 @@ try {
   await role("heading", "Restricted access").waitFor();
   assert.deepEqual(errors, []);
   console.log(
-    "Studio registration, sign-in, public profiles, Free limits, owner dashboard, moderation, BYOK, mobile, live demos, imports, publishing and access checks passed.",
+    "Studio registration, email verification request, public profiles, Free limits, guard switches, owner dashboard, moderation, BYOK, mobile, live demos, imports, publishing and access checks passed.",
   );
 } catch (e) {
   console.error(errors, await page?.locator("body").innerText());

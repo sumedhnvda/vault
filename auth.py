@@ -3,10 +3,12 @@
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
 
+from google.api_core.exceptions import Aborted, GoogleAPICallError, RetryError
 from google.auth import exceptions
 from google.auth.transport.requests import Request
 from google.oauth2 import id_token
@@ -106,6 +108,7 @@ def verify(token, config):
     return {
         "uid": uid,
         "email": email,
+        "emailVerified": claims.get("email_verified") is True,
         "isOwner": owner,
         "plan": "pro" if owner else "free",
         "name": clean_name,
@@ -131,9 +134,10 @@ def handle_for(email, taken):
     return candidate
 
 
-def free_limit(name, default):
+def free_limit(name, default, *, global_limit=False):
+    prefix = "VAULT_GLOBAL_FREE_" if global_limit else "VAULT_FREE_"
     try:
-        return max(0, int(os.getenv("VAULT_FREE_" + name, default)))
+        return max(0, int(os.getenv(prefix + name, default)))
     except ValueError:
         return default
 
@@ -175,6 +179,7 @@ def profile(uid, old, taken, identity, changes):
     """Compute the new record while holding the transaction's read locks."""
     if identity is not None:
         user = {**(old or {}), **identity}
+        user.pop("isOwner", None)
         if old:
             user.update(name=old["name"], handle=old["handle"])
             if old.get("plan") == "pro":
@@ -213,6 +218,145 @@ def profile(uid, old, taken, identity, changes):
     return user
 
 
+GUARD_STORAGE_ERRORS = (GoogleAPICallError, RetryError, sqlite3.OperationalError)
+
+
+class HighLoad(Exception):
+    pass
+
+
+class PlatformGuard:
+    """Cache display and runner state only. Reservations always read inside a transaction."""
+
+    flags = ("pauseSignups", "pauseLiveRuns", "pauseFreeAi")
+    defaults = dict.fromkeys(flags, False) | {
+        "notice": "",
+        "globalFreeAiSetupsUsed": 0,
+        "globalFreeCoversUsed": 0,
+    }
+
+    def __init__(self, *, db=None, client=None):
+        self.db = db
+        self.client = client
+        self.doc = client.collection("platform").document("guard") if client else None
+        self._lock = threading.Lock()
+        self._cached = None
+        self.claim_lock = threading.Lock() if client else None
+
+    def invalidate(self):
+        with self._lock:
+            self._cached = None
+
+    def _read(self, tx=None):
+        if self.doc is not None:
+            state = self.doc.get(transaction=tx).to_dict() or {}
+        else:
+            row = (
+                (tx or self.db())
+                .execute("select value from settings where key='guard'")
+                .fetchone()
+            )
+            state = json.loads(row[0]) if row else {}
+        return self.defaults | state
+
+    def _write(self, tx, state):
+        if self.doc is not None:
+            tx.set(self.doc, state)
+        else:
+            tx.execute(
+                "insert into settings(key,value) values('guard',?) "
+                "on conflict(key) do update set value=excluded.value",
+                (json.dumps(state),),
+            )
+
+    def get(self):
+        with self._lock:
+            now = time.monotonic()
+            if not self._cached or self._cached[0] <= now:
+                self._cached = (now + 15, self._read())
+            state = self._cached[1]
+        return state | global_caps()
+
+    def update(self, changes):
+        if not isinstance(changes, dict) or not changes:
+            raise BadRequest("Choose a guard setting to update.")
+        for key, value in changes.items():
+            if key == "notice":
+                if (
+                    not isinstance(value, str)
+                    or len(value) > 240
+                    or not value.isprintable()
+                ):
+                    raise BadRequest(
+                        "Enter a banner of up to 240 printable characters."
+                    )
+            elif (
+                key not in (*self.flags, "resetGlobalAiCounters")
+                or type(value) is not bool
+            ):
+                raise BadRequest("Unknown or invalid guard setting.")
+
+        def apply(tx):
+            state = self._read(tx) | changes
+            if state.pop("resetGlobalAiCounters", False):
+                state.update(globalFreeAiSetupsUsed=0, globalFreeCoversUsed=0)
+            self._write(tx, state)
+            return state
+
+        if self.doc is not None:
+            from google.cloud import firestore
+
+            saved = firestore.transactional(apply)(self.client.transaction())
+        else:
+            with self.db() as conn:
+                conn.execute("begin immediate")
+                saved = apply(conn)
+        self.invalidate()
+        return saved | global_caps()
+
+    def check_signup(self, tx, old, identity):
+        if (
+            old
+            or not identity
+            or identity["uid"] == LOCAL["uid"]
+            or identity.get("isOwner") is True
+        ):
+            return
+        try:
+            paused = self._read(tx)["pauseSignups"]
+        except GUARD_STORAGE_ERRORS:
+            paused = True
+        if paused:
+            raise HighLoad(
+                "Vault is experiencing high demand right now. New signups are temporarily "
+                "paused while we scale capacity — please check back shortly."
+            )
+
+    def reserve(self, tx, want_cover):
+        state = self._read(tx)
+        caps = global_caps()
+        if (
+            state["pauseFreeAi"]
+            or state["globalFreeAiSetupsUsed"] >= caps["globalFreeAiSetupsCap"]
+        ):
+            return None
+        state["globalFreeAiSetupsUsed"] += 1
+        cover = (
+            want_cover and state["globalFreeCoversUsed"] < caps["globalFreeCoversCap"]
+        )
+        if cover:
+            state["globalFreeCoversUsed"] += 1
+        self._write(tx, state)
+        return True, cover
+
+
+def global_caps():
+    return {
+        "globalFreeAiSetupsCap": free_limit("AI_SETUPS", 500, global_limit=True),
+        "globalFreeCoversCap": free_limit("AI_COVERS", 100, global_limit=True),
+    }
+
+
 class Users:
     def sign_in(self, identity):
         return self.save(identity["uid"], identity=identity)
@@ -232,21 +376,48 @@ class Users:
     def claim_free_ai(
         self, uid, max_setups, max_covers, want_cover=True
     ) -> tuple[bool, bool]:
-        def claim(user):
-            if user["plan"] != "free" or user["freeAiSetupsUsed"] >= max_setups:
+        def claim(user, tx):
+            if (
+                user["plan"] != "free"
+                or user.get("emailVerified") is not True
+                or user["freeAiSetupsUsed"] >= max_setups
+            ):
                 return None
-            user["freeAiSetupsUsed"] += 1
-            cover = want_cover and user["freeCoversUsed"] < max_covers
-            if cover:
-                user["freeCoversUsed"] += 1
-            return True, cover
+            reservation = self.guard.reserve(
+                tx, want_cover and user["freeCoversUsed"] < max_covers
+            )
+            if reservation:
+                user["freeAiSetupsUsed"] += 1
+                if reservation[1]:
+                    user["freeCoversUsed"] += 1
+            return reservation
 
-        return self._update(uid, claim) or (False, False)
+        # Avoid making local workers compete to upgrade the same Firestore
+        # document lock. The transaction still arbitrates across instances.
+        # A draft is already saved, so skip paid work if storage is overloaded.
+        lock = self.guard.claim_lock
+        if lock and not lock.acquire(timeout=1):
+            return False, False
+        try:
+            result = self._update(uid, claim)
+        except GUARD_STORAGE_ERRORS:
+            return False, False
+        except ValueError as error:
+            # Firestore wraps Aborted when its transaction retries run out.
+            if not isinstance(error.__cause__, Aborted):
+                raise
+            return False, False
+        finally:
+            if lock:
+                lock.release()
+        if result:
+            self.guard.invalidate()
+        return result or (False, False)
 
     def admin_update(self, uid, changes):
         validate_admin_changes(uid, changes)
 
-        def apply(user):
+        def apply(user, tx):
             if "plan" in changes:
                 user["plan"] = changes["plan"]
             if days := changes.get("extendHostingDays"):
@@ -266,6 +437,7 @@ class Users:
 class SQLiteUsers(Users):
     def __init__(self, db):
         self.db = db
+        self.guard = PlatformGuard(db=db)
         self._lock = threading.Lock()
         self._users: dict[str, dict] = {}
         self._handles: dict[str, str] = {}
@@ -344,6 +516,7 @@ class SQLiteUsers(Users):
                     is not None
                 )
 
+            self.guard.check_signup(conn, old, identity)
             user = profile(uid, old, db_taken, identity, changes)
             conn.execute(
                 "insert into users values(?,?) on conflict(uid) do update set profile=excluded.profile",
@@ -369,7 +542,7 @@ class SQLiteUsers(Users):
             if not row:
                 return None
             user = with_entitlements(json.loads(row[0]))
-            result = mutate(user)
+            result = mutate(user, conn)
             if result is not None:
                 conn.execute(
                     "update users set profile=? where uid=?", (json.dumps(user), uid)
@@ -394,6 +567,7 @@ class FirestoreUsers(Users):
         from google.cloud import firestore
 
         self.client = firestore.Client(project=project_id)
+        self.guard = PlatformGuard(client=self.client)
         self.users = self.client.collection("users")
         self.handles = self.client.collection("handles")
         self._lock = threading.Lock()
@@ -505,6 +679,7 @@ class FirestoreUsers(Users):
             def taken(handle):
                 return self.handles.document(handle).get(transaction=tx).exists
 
+            self.guard.check_signup(tx, old, identity)
             user = profile(uid, old, taken, identity, changes)
             handle = user["handle"]
             if not old or old["handle"] != handle:
@@ -529,7 +704,7 @@ class FirestoreUsers(Users):
             if not snap.exists:
                 return None
             user = firestore_profile(snap)
-            result = mutate(user)
+            result = mutate(user, tx)
             if result is not None:
                 tx.set(doc, user)
             return result

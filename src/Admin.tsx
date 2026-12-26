@@ -142,10 +142,15 @@ function Importer({
         {designer
           ? "When AI is on, Vault sends code and documentation to Gemini. Review your private draft before publishing."
           : "Start a private draft from your code. You can review and edit everything before publishing."}
-        {freeSetup && (
+        {freeSetup?.freeAiSetupAvailable && (
           <> {creditSummary(freeSetup)} Use your own Gemini key for AI edits.</>
         )}
       </p>
+      {freeSetup?.freeAiPausedReason && (
+        <p className="notice" role="status">
+          {creditSummary(freeSetup)}
+        </p>
+      )}
       {designer && !busy && (
         <label className="live-switch">
           <input
@@ -852,23 +857,31 @@ function Login({
   settings,
   reload,
   initialError,
+  onVerification,
 }: {
   settings: Config;
   reload: Reload;
   initialError: string;
+  onVerification: (sent: boolean | undefined) => void;
 }) {
   const [register, toggle] = useState(false);
   const [busy, wait] = useState(false);
   const [error, fail] = useState(initialError);
+  const [highLoad, setHighLoad] = useState("");
   async function login(action: () => Promise<string | undefined>) {
     wait(true);
     fail("");
+    setHighLoad("");
+    onVerification(undefined);
     try {
       const idToken = await action();
       if (idToken) await api("auth/firebase", "POST", { idToken });
       await reload();
     } catch (e) {
-      fail(authMessage(e));
+      if (e instanceof ApiError && e.code === "HIGH_LOAD") {
+        setHighLoad(e.message);
+        toggle(false);
+      } else fail(authMessage(e));
     } finally {
       wait(false);
     }
@@ -881,6 +894,18 @@ function Login({
         Turn your code into interactive projects and share them from your own
         Vault.
       </p>
+      {settings.notice && (
+        <p className="notice guard-banner" role="status">
+          {settings.notice}
+        </p>
+      )}
+      {(settings.pauseSignups || highLoad) && (
+        <p className="notice" role="status">
+          {highLoad ||
+            "New signups are temporarily paused due to high demand. Please check back shortly."}{" "}
+          Existing members can still sign in.
+        </p>
+      )}
       {settings.googleAuth && (
         <button
           disabled={busy}
@@ -918,10 +943,18 @@ function Login({
               const fields = new FormData(e.currentTarget);
               const email = String(fields.get("email")),
                 password = String(fields.get("password"));
+              const notify = fields.has("verifyEmail")
+                ? onVerification
+                : undefined;
               login(() =>
                 register
-                  ? signUpWithEmail(email, password, String(fields.get("name")))
-                  : signInWithEmail(email, password),
+                  ? signUpWithEmail(
+                      email,
+                      password,
+                      String(fields.get("name")),
+                      notify,
+                    )
+                  : signInWithEmail(email, password, notify),
               );
             }}
           >
@@ -951,13 +984,22 @@ function Login({
                 minLength={register ? 6 : undefined}
               />
             </label>
+            <label className="live-switch">
+              <input
+                key={String(register)}
+                type="checkbox"
+                name="verifyEmail"
+                defaultChecked={register}
+              />
+              Email me a verification link for free AI
+            </label>
             <button className="btn primary" disabled={busy}>
               {register ? "Create account" : "Sign in"}
             </button>
           </form>
           <button
             className="text-button"
-            disabled={busy}
+            disabled={busy || settings.pauseSignups}
             onClick={() => {
               toggle(!register);
               fail("");
@@ -1017,7 +1059,10 @@ type StudioData = {
   projectLimit: number | null;
   designer: boolean;
   isOwner: boolean;
+  notice: string;
   freeAiSetupAvailable: boolean;
+  freeAiPausedReason: "high_load" | "unverified_email" | "";
+  freeCoversPaused: boolean;
   freeAiSetups: number;
   freeAiCovers: number;
   freeAiSetupsRemaining: number;
@@ -1031,6 +1076,21 @@ function hostingDuration(days: number) {
 }
 
 function creditSummary(data: StudioData) {
+  if (data.freeAiPausedReason) {
+    const reason =
+      data.freeAiPausedReason === "unverified_email"
+        ? "To use free AI, verify your email and sign in again. You can request a link at sign-in."
+        : "Free hosted AI is temporarily paused.";
+    return (
+      reason +
+      " You can still import and publish with Vault’s built-in layout or use your own Gemini key."
+    );
+  }
+  if (data.freeCoversPaused && data.freeAiSetupAvailable)
+    return (
+      data.freeAiSetupsRemaining +
+      " free AI interface setups left. Free AI covers are temporarily paused."
+    );
   const covers = data.freeAiCovers;
   return `${data.freeAiSetupsRemaining}/${data.freeAiSetups} free AI interface setups left. ${data.freeCoversRemaining}/${covers} free AI ${covers === 1 ? "cover" : "covers"} left.`;
 }
@@ -1167,14 +1227,16 @@ function GeminiKey({
           <small>{active ? "Active in this tab" : "Needed for AI edits"}</small>
         </h3>
         <p>
-          {data.user.plan === "free" && <>{creditSummary(data)} </>}
+          {!active && data.user.plan === "free" && <>{creditSummary(data)} </>}
           {active
             ? "Imports and AI edits use your key. It stays in this tab’s session and is sent through Vault to Gemini only for AI requests."
-            : data.freeAiSetupAvailable
-              ? "Use your own key for AI edits and extra covers. Other projects use a plot or an abstract cover."
-              : data.user.plan === "free" && data.freeAiSetupsRemaining > 0
-                ? "Hosted AI is unavailable. You can import without AI or use your own key for imports and edits."
-                : "Add your own key for AI imports and edits. It stays in this tab’s session."}
+            : data.freeAiPausedReason
+              ? null
+              : data.freeAiSetupAvailable
+                ? "Use your own key for AI edits and extra covers. Other projects use a plot or an abstract cover."
+                : data.user.plan === "free" && data.freeAiSetupsRemaining > 0
+                  ? "Hosted AI is unavailable. You can import without AI or use your own key for imports and edits."
+                  : "Add your own key for AI imports and edits. It stays in this tab’s session."}
         </p>
       </div>
       {active ? (
@@ -1266,6 +1328,11 @@ function Studio({ data, reload }: { data: StudioData; reload: Reload }) {
     );
   return (
     <>
+      {data.notice && (
+        <p className="notice guard-banner" role="status">
+          {data.notice}
+        </p>
+      )}
       <Profile data={data} reload={reload} />
       {(user.plan === "free" || !data.designer) && (
         <GeminiKey active={!!gemini} data={data} save={saveKey} />
@@ -1342,7 +1409,7 @@ function Studio({ data, reload }: { data: StudioData; reload: Reload }) {
       {upload && (
         <Importer
           designer={designer || !!data.freeAiSetupAvailable}
-          freeSetup={!designer && data.freeAiSetupAvailable ? data : undefined}
+          freeSetup={!designer && user.plan === "free" ? data : undefined}
           account={{ uid: user.uid, gemini }}
           open={async (id) => {
             await reload();
@@ -1385,6 +1452,7 @@ export default function Admin() {
   const [data, setData] = useState<StudioData | null>();
   const [error, fail] = useState("");
   const [redirectError, report] = useState("");
+  const [verificationSent, setVerificationSent] = useState<boolean>();
   async function reload() {
     try {
       setData(await api("projects?mine=1"));
@@ -1396,14 +1464,16 @@ export default function Admin() {
   async function start() {
     fail("");
     try {
-      const options = await config();
+      const options = await config(true);
       setSettings(options);
       if (options.googleAuth) {
         try {
           const idToken = await redirectToken();
           if (idToken) await api("auth/firebase", "POST", { idToken });
         } catch (e) {
-          report(authMessage(e));
+          if (e instanceof ApiError && e.code === "HIGH_LOAD")
+            setSettings({ ...options, pauseSignups: true });
+          else report(authMessage(e));
         }
       }
       await reload();
@@ -1425,8 +1495,22 @@ export default function Admin() {
     );
   if (!settings || data === undefined) return <p>Opening Studio…</p>;
   return data ? (
-    <Studio key={data.user.uid} data={data} reload={reload} />
+    <>
+      {verificationSent !== undefined && (
+        <p className="notice guard-banner" role="status">
+          {verificationSent
+            ? "Check your inbox for a verification link. After you verify your email, sign in again to update your account."
+            : "We couldn’t send a verification link. You can still use Studio and request another link at sign-in."}
+        </p>
+      )}
+      <Studio key={data.user.uid} data={data} reload={reload} />
+    </>
   ) : (
-    <Login settings={settings} initialError={redirectError} reload={reload} />
+    <Login
+      settings={settings}
+      initialError={redirectError}
+      reload={reload}
+      onVerification={setVerificationSent}
+    />
   );
 }

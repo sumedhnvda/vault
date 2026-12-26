@@ -69,6 +69,7 @@ type Stats = {
   freeAiSetups: number;
 };
 type Overview = {
+  guard: Guard;
   stats: Stats;
   users: Member[];
   projects: Entry[];
@@ -149,6 +150,89 @@ function Metrics({ stats: s }: { stats: Stats }) {
         detail={"DB · " + formatBytes(s.dbSizeBytes)}
       />
     </div>
+  );
+}
+
+const switches = {
+  pauseSignups: "Pause new signups",
+  pauseLiveRuns: "Pause heavy live runs",
+  pauseFreeAi: "Pause free hosted AI",
+} as const;
+type Guard = Record<keyof typeof switches, boolean> & {
+  notice: string;
+  globalFreeAiSetupsUsed: number;
+  globalFreeAiSetupsCap: number;
+  globalFreeCoversUsed: number;
+  globalFreeCoversCap: number;
+};
+
+function TrafficGuard({
+  guard,
+  busy,
+  update,
+}: {
+  guard: Guard;
+  busy: boolean;
+  update: (changes: Partial<Guard>) => void;
+}) {
+  const [draft, setDraft] = useState<string>();
+  const notice = draft ?? guard.notice;
+  useEffect(() => setDraft(undefined), [guard.notice]);
+  const usage = [
+    ["UI setups", guard.globalFreeAiSetupsUsed, guard.globalFreeAiSetupsCap],
+    ["covers", guard.globalFreeCoversUsed, guard.globalFreeCoversCap],
+  ] as const;
+  return (
+    <section className="panel traffic-guard" aria-labelledby="guard-title">
+      <div className="guard-usage">
+        <div>
+          <h2 id="guard-title">Traffic &amp; Cost Guard</h2>
+          <small>Free hosted AI across all accounts</small>
+        </div>
+        {usage.map(([label, used, cap]) => (
+          <div key={label}>
+            <span>
+              {number(used)} / {number(cap)} {label}
+            </span>
+            <progress aria-label={label} value={used} max={cap || 1} />
+          </div>
+        ))}
+      </div>
+      <div className="guard-controls">
+        {(Object.keys(switches) as (keyof typeof switches)[]).map((key) => (
+          <button
+            key={key}
+            className="row"
+            role="switch"
+            aria-checked={guard[key]}
+            disabled={busy}
+            onClick={() => update({ [key]: !guard[key] })}
+          >
+            <span aria-hidden="true" />
+            {switches[key]}
+          </button>
+        ))}
+      </div>
+      <form
+        className="row"
+        onSubmit={(e) => {
+          e.preventDefault();
+          update({ notice });
+        }}
+      >
+        <input
+          aria-label="Banner message"
+          placeholder="Optional banner while any pause is active"
+          value={notice}
+          maxLength={240}
+          disabled={busy}
+          onChange={(e) => setDraft(e.target.value)}
+        />
+        <button className="btn" disabled={busy || guard.notice === notice}>
+          Save
+        </button>
+      </form>
+    </section>
   );
 }
 
@@ -317,12 +401,17 @@ export default function Owner() {
   const [page, setPage] = useState(0);
   const [deleting, confirm] = useState<Entry>();
 
-  async function refresh(action?: () => Promise<unknown>) {
+  function refresh(action?: () => Promise<unknown>) {
+    return load(async () => {
+      await action?.();
+      return api("owner/overview");
+    });
+  }
+  async function load(fetchData: () => Promise<Overview>) {
     setBusy(true);
     setError("");
     try {
-      if (action) await action();
-      setData(await api("owner/overview"));
+      setData(await fetchData());
     } catch (e) {
       if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
         setData(undefined);
@@ -436,6 +525,16 @@ export default function Owner() {
         </button>
       </div>
       <Metrics stats={data.stats} />
+      <TrafficGuard
+        guard={data.guard}
+        busy={busy}
+        update={(changes) =>
+          load(async () => ({
+            ...data,
+            ...(await api("owner/guard", "PATCH", changes, account)),
+          }))
+        }
+      />
       <div className="row owner-tabs">
         <button aria-pressed={!projects} onClick={() => switchTab(false)}>
           Users &amp; Vaults

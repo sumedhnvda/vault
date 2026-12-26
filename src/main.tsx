@@ -34,7 +34,7 @@ const Owner = lazy(() => import("./Owner"));
 const Admin = lazy(() => import("./Admin"));
 const loadReader = () => import("./Reader");
 const Reader = lazy(loadReader);
-function Card({ p }: { p: Project }) {
+function Card({ p, paused }: { p: Project; paused: boolean }) {
   return (
     <article
       className="card"
@@ -57,7 +57,7 @@ function Card({ p }: { p: Project }) {
         <p>{p.summary}</p>
         <div className="row between bottom">
           <Tags tags={p.tags} max={2} />
-          {p.live ? (
+          {p.live && !paused ? (
             <span className="try">
               <CirclePlay />
               Try demo
@@ -75,6 +75,8 @@ function App() {
   const [path, setPath] = useState(location.pathname);
   const [data, setData] = useState<{
     owner?: Creator;
+    notice: string;
+    pauseLiveRuns: boolean;
     route: string;
     signedIn?: boolean;
     projects: Project[];
@@ -273,6 +275,11 @@ function App() {
           <p>Loading projects…</p>
         ) : (
           <>
+            {data.notice && (
+              <p className="notice guard-banner" role="status">
+                {data.notice}
+              </p>
+            )}
             <div className="intro row between">
               {data.owner ? (
                 <div className="row vault-identity">
@@ -292,7 +299,9 @@ function App() {
                     <span className="count">{base.length}</span>
                   </h1>
                   <p>
-                    Try an experiment, change the inputs, and see what happens.
+                    {data.pauseLiveRuns
+                      ? "Live runs are taking a short break. Explore saved outputs and source code."
+                      : "Try an experiment, change the inputs, and see what happens."}
                   </p>
                 </div>
               )}
@@ -368,7 +377,7 @@ function App() {
             {filtered.length ? (
               <div className={list ? "cards list" : "cards"}>
                 {filtered.map((p) => (
-                  <Card p={p} key={p.id} />
+                  <Card p={p} key={p.id} paused={data.pauseLiveRuns} />
                 ))}
               </div>
             ) : (

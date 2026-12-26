@@ -126,6 +126,8 @@ You don’t need any special boilerplate — Vault inspects standard `.py` scrip
 | --- | --- | --- |
 | `VAULT_ADMIN_KEY` | Auto-generated in `<VAULT_DATA>/admin-key` | Admin sign-in secret |
 | `GEMINI_API_KEY` | Optional (`<VAULT_DATA>/gemini-key`) | Enables AI titles, summaries, covers, sample photos, and custom UIs |
+| `VAULT_GLOBAL_FREE_AI_SETUPS` | `500` | Maximum Free hosted AI setup reservations across all accounts. Set to 0 to disable Free hosted AI. |
+| `VAULT_GLOBAL_FREE_AI_COVERS` | `100` | Maximum Free hosted cover or sample image reservations. Set to 0 to keep text setups only. |
 | `VAULT_GEMINI_MODEL` | `gemini-helium` | Gemini model for layout & metadata generation |
 | `VAULT_IMAGE_MODEL` | `gemini-3.1-flash-image` | Gemini model for cover & sample photo generation |
 | `VAULT_DATA` | `./.vault` | Directory for SQLite DB, keys, session secret, assets, and model cache |
@@ -134,6 +136,14 @@ You don’t need any special boilerplate — Vault inspects standard `.py` scrip
 | `VAULT_HTTPS` | `0` | Set to `1` behind HTTPS reverse proxies (`ProxyFix` + `Secure` cookies) |
 | `VAULT_RUN` | `1` | Set to `0` to disable live sandbox execution |
 | `PORT` | `5080` | Server port |
+
+### Traffic & Cost Guard
+
+Owners can pause signups, heavy runs and model downloads, or Free hosted AI independently at `/owner`. Existing members retain access and published projects remain readable. A saved banner appears during a pause. Other workers can take up to 15 seconds to refresh the banner and runner state. New signups and Free AI reservations check stored settings in their transactions.
+
+Free hosted AI requires a verified Firebase email. Email users can request a verification link when creating an account or signing in, then sign in again after verification. Built-in layouts and personal Gemini keys remain available. Pro usage and personal keys are outside these Free limits.
+
+Global counts start at zero when the guard is introduced. Each reservation counts even if generation fails or a plot supplies the cover. The counters persist until an owner sends `{"resetGlobalAiCounters":true}` to `PATCH /api/owner/guard` with `X-Vault: 1`. This leaves per-account credits unchanged. All instances must share one store and identical caps. Use `VAULT_USE_FIRESTORE=1` with the same Firebase project for separate instances. Independent SQLite files each enforce their own limits.
 
 ---
 

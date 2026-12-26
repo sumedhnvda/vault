@@ -105,6 +105,8 @@ export type ElementSpec = {
   options?: string[];
 };
 export type Full = Project & {
+  pauseLiveRuns?: boolean;
+  notice?: string;
   design?: { layout: ElementSpec; model: string; entry: string };
   designError?: string;
   previewOutputs?: { text?: string; image?: string }[];
