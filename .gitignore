@@ -12,3 +12,11 @@ node_modules/
 .models/
 .vercel/
 .taste-skill/
+*.mp4
+*.webm
+*.mov
+*.mkv
+*.wav
+*.m4a
+landing/media/commercial*
+vault-commercial*/

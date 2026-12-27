@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <!-- A blob worker inherits this policy. Even a recovered native fetch or
+       importScripts cannot reach Vault or the network. -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>Vault browser Python</title>
+  </head>
+  <body>
+    <script>
+      "use strict";
+      if (self.origin === "null" && parent !== self) {
+        let worker;
+        function start(event) {
+          if (
+            event.source !== parent ||
+            event.origin !== location.origin ||
+            event.data?.type !== "vault-run"
+          )
+            return;
+          removeEventListener("message", start);
+          const { id, scripts, request, assets } = event.data;
+          const send = (message) => parent.postMessage({ ...message, id }, "*");
+          const fail = () => {
+            worker?.terminate();
+            send({
+              status: "error",
+              detail:
+                "Browser Python could not start. Check your connection and try again.",
+            });
+          };
+          try {
+            const url = URL.createObjectURL(
+              new Blob(scripts, { type: "text/javascript" }),
+            );
+            worker = new Worker(url);
+            URL.revokeObjectURL(url);
+            worker.onerror = worker.onmessageerror = fail;
+            worker.onmessage = ({ data }) => {
+              if (data.status === "error" || data.status === "done")
+                worker.terminate();
+              send(data);
+            };
+            worker.postMessage({ ...request, assets }, Object.values(assets));
+            addEventListener("pagehide", () => worker.terminate(), {
+              once: true,
+            });
+          } catch {
+            fail();
+          }
+        }
+        addEventListener("message", start);
+        parent.postMessage({ type: "vault-sandbox-ready" }, "*");
+      }
+    </script>
+  </body>
+</html>

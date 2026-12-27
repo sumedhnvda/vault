@@ -21,15 +21,100 @@ ROOT = Path(__file__).resolve().parent
 SLOTS = threading.BoundedSemaphore(2)
 # Root container workers share the nobody uid. Keep their temporary files separate in time.
 _CONTAINER_SLOT = threading.BoundedSemaphore(1)
+SLOT_WAIT_SECONDS = 0.4
 _CACHE_LOCK = threading.Lock()
 _RUN_CACHE: OrderedDict[str, list[dict]] = OrderedDict()
 _RUN_CACHE_MAX = 256
+_INFLIGHT: dict[str, tuple[threading.Event, dict]] = {}
 _FORM_CACHE: OrderedDict[str, dict] = OrderedDict()
 _FORM_CACHE_MAX = 256
 _DET_CACHE: OrderedDict[str, bool] = OrderedDict()
 _DET_CACHE_MAX = 512
 _FP_CACHE: OrderedDict[tuple[str, int], str] = OrderedDict()
 _FP_CACHE_MAX = 256
+
+
+class RunnerBusy(Exception):
+    """Raised when all sandbox execution slots remain busy past the short wait window."""
+
+
+ENV_VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_BLOCKED_ENV_EXACT = frozenset(
+    {
+        "PATH",
+        "PYTHONPATH",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "MPLBACKEND",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "USER",
+        "SHELL",
+        "PWD",
+    }
+)
+_BLOCKED_ENV_PREFIXES = (
+    "VAULT_",
+    "GOOGLE_",
+    "FIREBASE_",
+    "GCLOUD_",
+    "PYTHON",
+    "LD_",
+)
+
+
+def is_blocked_env_var(name: str) -> bool:
+    """Return True if an environment variable name is security-sensitive and forbidden."""
+    if not isinstance(name, str) or not name:
+        return True
+    upper = name.upper()
+    if upper in _BLOCKED_ENV_EXACT:
+        return True
+    return any(upper.startswith(prefix) for prefix in _BLOCKED_ENV_PREFIXES)
+
+
+def sanitize_extra_env(extra_env, allowed_names=None) -> dict[str, str]:
+    """Validate and filter visitor-supplied API key environment variables."""
+    if extra_env is None:
+        return {}
+    if not isinstance(extra_env, dict):
+        raise ImportProblem("Invalid visitor API keys payload.")
+    if len(extra_env) > 20:
+        raise ImportProblem("Too many API keys supplied.")
+    allowed = set(allowed_names) if allowed_names is not None else None
+    cleaned: dict[str, str] = {}
+    for k, v in extra_env.items():
+        if not isinstance(k, str) or not ENV_VAR_NAME_RE.fullmatch(k):
+            raise ImportProblem(f"Invalid environment variable name: {str(k)[:40]}")
+        if is_blocked_env_var(k):
+            raise ImportProblem(f"Environment variable {k} is not permitted.")
+        if allowed is not None and k not in allowed:
+            continue
+        if not isinstance(v, str):
+            raise ImportProblem(f"API key value for {k} must be a string.")
+        val = v.strip()
+        if not val:
+            continue
+        if len(val) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in val):
+            raise ImportProblem(f"Invalid API key value for {k}.")
+        cleaned[k] = val
+    return cleaned
+
+
+def _redact_secrets(text: str, secret_values) -> str:
+    if not text or not secret_values:
+        return text
+    out = text
+    for val in secret_values:
+        if isinstance(val, str) and len(val) >= 6:
+            out = out.replace(val, "[redacted]")
+    return out
 
 
 def clear_caches():
@@ -412,7 +497,8 @@ def available():
     return ok
 
 
-def command(asset_dir=None, model_dir=None):
+def command(asset_dir=None, model_dir=None, extra_env=None):
+    clean_extra = sanitize_extra_env(extra_env)
     args = [
         "bwrap",
         "--unshare-all",
@@ -468,7 +554,7 @@ def command(asset_dir=None, model_dir=None):
     if asset_dir and Path(asset_dir).is_dir():
         idx = args.index("--proc")
         args[idx:idx] = ["--ro-bind", str(asset_dir), "/assets"]
-    for key, value in dict(
+    base_env = dict(
         HOME="/tmp",
         MPLBACKEND="Agg",
         OMP_NUM_THREADS="1",
@@ -477,12 +563,16 @@ def command(asset_dir=None, model_dir=None):
         NUMEXPR_NUM_THREADS="1",
         LANG="C.UTF-8",
         VAULT_MODEL_DIR="/models",
-    ).items():
+    )
+    for key, value in base_env.items():
+        args.extend(["--setenv", key, value])
+    for key, value in clean_extra.items():
         args.extend(["--setenv", key, value])
     return [*args, "/python/bin/python3", "-ISB", "/worker.py"]
 
 
-def container_env(asset_dir=None, model_dir=None, work_dir="/tmp"):
+def container_env(asset_dir=None, model_dir=None, work_dir="/tmp", extra_env=None):
+    clean_extra = sanitize_extra_env(extra_env)
     env = {
         "PATH": "/usr/bin:/bin",
         "HOME": str(work_dir),
@@ -500,6 +590,7 @@ def container_env(asset_dir=None, model_dir=None, work_dir="/tmp"):
         env["VAULT_ASSET_DIR"] = str(asset_dir)
     if model_dir and Path(model_dir).is_dir():
         env["VAULT_MODEL_DIR"] = str(model_dir)
+    env.update(clean_extra)
     return env
 
 
@@ -527,11 +618,22 @@ def stage_files(source, destination):
     return destination
 
 
-def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None):
+def run(
+    files,
+    spec,
+    values,
+    images,
+    photo=None,
+    asset_dir=None,
+    model_dir=None,
+    extra_env=None,
+    meta_out=None,
+):
     if not available():
         raise ImportProblem("Live runs are disabled on this server.")
     if not isinstance(values, dict):
         raise ImportProblem("Invalid inputs.")
+    clean_extra_env = sanitize_extra_env(extra_env)
     params = {}
     for field in spec["fields"]:
         name = field["name"]
@@ -555,8 +657,13 @@ def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None)
     target = next(f for f in files if f["path"] == spec["entry"])
     blocks = sources(target)
     photo_bytes = photo or images.get(spec.get("example"))
-    cacheable = is_deterministic(blocks)
+    # Visitor BYOK runs MUST bypass both _RUN_CACHE and _INFLIGHT coalescing.
+    cacheable = is_deterministic(blocks) and not clean_extra_env
     run_key = None
+    inflight_event = None
+    inflight_holder = None
+    is_leader = False
+
     if cacheable:
         h = hashlib.sha256()
         h.update(
@@ -584,101 +691,156 @@ def run(files, spec, values, images, photo=None, asset_dir=None, model_dir=None)
             hit = _RUN_CACHE.get(run_key)
             if hit is not None:
                 _RUN_CACHE.move_to_end(run_key)
+                if meta_out is not None:
+                    meta_out["cached"] = True
                 return [dict(item) for item in hit]
+            existing = _INFLIGHT.get(run_key)
+            if existing is not None:
+                inflight_event, inflight_holder = existing
+            else:
+                inflight_event = threading.Event()
+                inflight_holder = {"items": None, "error": None}
+                _INFLIGHT[run_key] = (inflight_event, inflight_holder)
+                is_leader = True
 
-    container_root = sandbox_mode() == "container" and os.geteuid() == 0
-    slots = _CONTAINER_SLOT if container_root else SLOTS
-    if not slots.acquire(blocking=False):
-        raise ImportProblem("The demo runner is busy. Try again in a moment.")
+        if not is_leader:
+            if not inflight_event.wait(timeout=30):
+                raise ImportProblem(
+                    "Timed out waiting for an identical demo run to finish. Please try again."
+                )
+            if inflight_holder["error"] is not None:
+                raise inflight_holder["error"]
+            if inflight_holder["items"] is not None:
+                if meta_out is not None:
+                    meta_out["cached"] = True
+                return [dict(item) for item in inflight_holder["items"]]
+            raise ImportProblem("The demo runner did not produce a readable result.")
+
     try:
+        container_root = sandbox_mode() == "container" and os.geteuid() == 0
+        slots = _CONTAINER_SLOT if container_root else SLOTS
+        if not slots.acquire(timeout=SLOT_WAIT_SECONDS):
+            if meta_out is not None:
+                meta_out["skip_compute"] = True
+            raise RunnerBusy(
+                "The demo runner is busy with another visitor right now. Your inputs are saved — try again in a few seconds."
+            )
+        try:
 
-        def encode(raw):
-            return base64.b64encode(raw).decode() if raw else None
+            def encode(raw):
+                return base64.b64encode(raw).decode() if raw else None
 
-        project = {f["path"]: f["text"] for f in files if "text" in f}
-        media = {
-            f["path"]: encode(images[f["image"]])
-            for f in files
-            if "image" in f and f["image"] in images
-        }
-        payload = dict(
-            project=project,
-            media=media,
-            spec=spec,
-            params=params,
-            blocks=blocks,
-            notebook="cells" in target,
-            photo=encode(photo_bytes),
-        )
-        with (
-            tempfile.TemporaryFile() as out,
-            tempfile.TemporaryDirectory(prefix="vault-run-") as work_dir,
-        ):
-            try:
-                privileges = {}
-                if sandbox_mode() == "bwrap":
-                    cmd = command(asset_dir=asset_dir, model_dir=model_dir)
-                    proc_env = {"PATH": "/usr/bin:/bin"}
-                    cwd = None
-                else:
-                    cmd = [sys.executable, "-ISB", str(ROOT / "worker.py")]
-                    if container_root:
-                        privileges = dict(user="nobody", group=65534, extra_groups=[])
-                        work = Path(work_dir)
-                        asset_dir = stage_files(asset_dir, work / "assets")
-                        model_dir = stage_files(model_dir, work / "models")
-                        work.chmod(0o777)
-                    proc_env = container_env(asset_dir, model_dir, work_dir)
-                    cwd = work_dir
-                result = subprocess.run(
-                    cmd,
-                    input=json.dumps(payload).encode(),
-                    stdout=out,
-                    stderr=subprocess.DEVNULL,
-                    env=proc_env,
-                    cwd=cwd,
-                    timeout=24,
-                    **privileges,
-                )
-            except subprocess.TimeoutExpired:
-                raise ImportProblem(
-                    "This project exceeded the 24 second limit. Try a smaller input."
-                ) from None
-            if result.returncode or out.tell() > 8 * 1024 * 1024:
-                raise ImportProblem(
-                    "The isolated run stopped. Check the runtime and project size."
-                )
-            out.seek(0)
-            try:
-                report = json.load(out)
-                if not isinstance(report, dict):
-                    raise ValueError
-                if isinstance(report.get("error"), str):
-                    raise ImportProblem(report["error"][:350])
-                items = report["items"]
-                if not isinstance(items, list):
-                    raise ValueError
-                cleaned = [
-                    {"text": o["text"][:10000]}
-                    if isinstance(o.get("text"), str)
-                    else {"png": o["png"]}
-                    for o in items[:16]
-                    if isinstance(o, dict)
-                    and (
-                        isinstance(o.get("text"), str) or isinstance(o.get("png"), str)
+            project = {f["path"]: f["text"] for f in files if "text" in f}
+            media = {
+                f["path"]: encode(images[f["image"]])
+                for f in files
+                if "image" in f and f["image"] in images
+            }
+            payload = dict(
+                project=project,
+                media=media,
+                spec=spec,
+                params=params,
+                blocks=blocks,
+                notebook="cells" in target,
+                photo=encode(photo_bytes),
+            )
+            with (
+                tempfile.TemporaryFile() as out,
+                tempfile.TemporaryDirectory(prefix="vault-run-") as work_dir,
+            ):
+                try:
+                    privileges = {}
+                    if sandbox_mode() == "bwrap":
+                        cmd = command(
+                            asset_dir=asset_dir,
+                            model_dir=model_dir,
+                            extra_env=clean_extra_env or None,
+                        )
+                        proc_env = {"PATH": "/usr/bin:/bin"}
+                        cwd = None
+                    else:
+                        cmd = [sys.executable, "-ISB", str(ROOT / "worker.py")]
+                        if container_root:
+                            privileges = dict(
+                                user="nobody", group=65534, extra_groups=[]
+                            )
+                            work = Path(work_dir)
+                            asset_dir = stage_files(asset_dir, work / "assets")
+                            model_dir = stage_files(model_dir, work / "models")
+                            work.chmod(0o777)
+                        proc_env = container_env(
+                            asset_dir,
+                            model_dir,
+                            work_dir,
+                            extra_env=clean_extra_env or None,
+                        )
+                        cwd = work_dir
+                    result = subprocess.run(
+                        cmd,
+                        input=json.dumps(payload).encode(),
+                        stdout=out,
+                        stderr=subprocess.DEVNULL,
+                        env=proc_env,
+                        cwd=cwd,
+                        timeout=24,
+                        **privileges,
                     )
-                ]
-                if run_key is not None:
-                    with _CACHE_LOCK:
-                        _RUN_CACHE[run_key] = [dict(item) for item in cleaned]
-                        if len(_RUN_CACHE) > _RUN_CACHE_MAX:
-                            _RUN_CACHE.popitem(last=False)
-                return cleaned
-            except (KeyError, ValueError, RecursionError) as e:
-                if isinstance(e, ImportProblem):
-                    raise
-                raise ImportProblem(
-                    "This run did not produce a readable result."
-                ) from None
+                except subprocess.TimeoutExpired:
+                    raise ImportProblem(
+                        "This project exceeded the 24 second limit. Try a smaller input."
+                    ) from None
+                if result.returncode or out.tell() > 8 * 1024 * 1024:
+                    raise ImportProblem(
+                        "The isolated run stopped. Check the runtime and project size."
+                    )
+                out.seek(0)
+                try:
+                    report = json.load(out)
+                    if not isinstance(report, dict):
+                        raise ValueError
+                    secret_vals = list(clean_extra_env.values())
+                    if isinstance(report.get("error"), str):
+                        err_msg = _redact_secrets(report["error"][:350], secret_vals)
+                        raise ImportProblem(err_msg)
+                    items = report["items"]
+                    if not isinstance(items, list):
+                        raise ValueError
+                    cleaned = [
+                        {"text": _redact_secrets(o["text"][:10000], secret_vals)}
+                        if isinstance(o.get("text"), str)
+                        else {"png": o["png"]}
+                        for o in items[:16]
+                        if isinstance(o, dict)
+                        and (
+                            isinstance(o.get("text"), str)
+                            or isinstance(o.get("png"), str)
+                        )
+                    ]
+                    if run_key is not None and not clean_extra_env:
+                        with _CACHE_LOCK:
+                            _RUN_CACHE[run_key] = [dict(item) for item in cleaned]
+                            if len(_RUN_CACHE) > _RUN_CACHE_MAX:
+                                _RUN_CACHE.popitem(last=False)
+                        if is_leader and inflight_holder is not None:
+                            inflight_holder["items"] = [dict(item) for item in cleaned]
+                    if meta_out is not None:
+                        meta_out["cached"] = False
+                    return cleaned
+                except (KeyError, ValueError, RecursionError) as e:
+                    if isinstance(e, ImportProblem):
+                        raise
+                    raise ImportProblem(
+                        "This run did not produce a readable result."
+                    ) from None
+        finally:
+            slots.release()
+    except BaseException as exc:
+        if is_leader and inflight_holder is not None:
+            inflight_holder["error"] = exc
+        raise
     finally:
-        slots.release()
+        if is_leader and inflight_event is not None:
+            with _CACHE_LOCK:
+                _INFLIGHT.pop(run_key, None)
+            inflight_event.set()

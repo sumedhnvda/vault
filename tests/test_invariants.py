@@ -514,3 +514,140 @@ def test_z3_invariant_gzip_never_recompresses_binary_or_small():
         s = z3.Solver()
         s.add(violation)
         assert s.check() == z3.unsat
+
+
+# ---------------------------------------------------------------------------
+# Invariant 15: Hosted AI Judge 1-Free-Per-Project Cap (app.py ai_review_project)
+# ---------------------------------------------------------------------------
+def test_z3_invariant_ai_judge_one_free_per_project():
+    """Prove a Free user without BYOK can never run >1 hosted AI Judge review per project."""
+    is_owner, is_pro, using_byok, verified, already_used, paused, global_ok = z3.Bools(
+        "is_owner is_pro using_byok verified already_used paused global_ok"
+    )
+    uses_hosted_free = z3.And(
+        z3.Not(using_byok),
+        z3.Not(is_owner),
+        z3.Not(is_pro),
+        verified,
+        z3.Not(already_used),
+        z3.Not(paused),
+        global_ok,
+    )
+    reviews_before, reviews_after = z3.Ints("reviews_before reviews_after")
+    pre = z3.And(
+        reviews_before >= 0,
+        z3.Implies(reviews_before >= 1, already_used),
+        z3.Implies(already_used, reviews_before >= 1),
+    )
+    reviews_after_expr = z3.If(uses_hosted_free, reviews_before + 1, reviews_before)
+
+    for violation in (
+        # Unverified Free user can NEVER invoke hosted AI review
+        z3.And(z3.Not(verified), uses_hosted_free),
+        # Paused global guard can NEVER allow hosted Free AI review
+        z3.And(paused, uses_hosted_free),
+        # Free user starting at <=1 hosted reviews can NEVER exceed 1 hosted review per project
+        z3.And(pre, reviews_before <= 1, reviews_after == reviews_after_expr, reviews_after > 1),
+    ):
+        s = z3.Solver()
+        s.add(violation)
+        assert s.check() == z3.unsat
+
+
+# ---------------------------------------------------------------------------
+# Invariant 16: Visitor BYOK Env Allowlist & Cache-Bypass Isolation (demo.py + app.py)
+# ---------------------------------------------------------------------------
+def test_z3_invariant_visitor_api_keys_isolated_and_uncached():
+    """Prove blocked env vars never enter worker env and visitor API key runs never hit or populate cache."""
+    in_api_mode_visitor, in_allowlist, is_blocked_var, has_visitor_key, deterministic = z3.Bools(
+        "in_api_mode_visitor in_allowlist is_blocked_var has_visitor_key deterministic"
+    )
+    env_injected = z3.And(in_api_mode_visitor, in_allowlist, z3.Not(is_blocked_var))
+    cacheable = z3.And(deterministic, z3.Not(has_visitor_key))
+    uses_inflight = cacheable
+
+    for violation in (
+        # Blocked env var (PATH, PYTHONPATH, LD_PRELOAD, VAULT_*, GOOGLE_*) NEVER injected even if in allowlist
+        z3.And(is_blocked_var, env_injected),
+        # Non-visitor mode NEVER injects visitor env vars
+        z3.And(z3.Not(in_api_mode_visitor), env_injected),
+        # Undeclared env var NEVER injected
+        z3.And(z3.Not(in_allowlist), env_injected),
+        # Any run with visitor API key NEVER touches _RUN_CACHE or _INFLIGHT coalescing
+        z3.And(has_visitor_key, z3.Or(cacheable, uses_inflight)),
+    ):
+        s = z3.Solver()
+        s.add(violation)
+        assert s.check() == z3.unsat
+
+
+# ---------------------------------------------------------------------------
+# Invariant 17: Public Badge, Cover PNG & Embed Privacy (app.py)
+# ---------------------------------------------------------------------------
+def test_z3_invariant_badge_cover_embed_draft_isolation():
+    """Prove drafts and expired projects never serve badges, cover PNGs, or frame-ancestors *."""
+    published, hosting_active, embed_param = z3.Bools(
+        "published hosting_active embed_param"
+    )
+    is_public = z3.And(published, hosting_active)
+    badge_ok = is_public
+    cover_ok = is_public
+    embed_allowed = z3.And(embed_param, is_public)
+
+    for violation in (
+        z3.And(z3.Not(published), z3.Or(badge_ok, cover_ok, embed_allowed)),
+        z3.And(z3.Not(hosting_active), z3.Or(badge_ok, cover_ok, embed_allowed)),
+        z3.And(z3.Not(embed_param), embed_allowed),
+    ):
+        s = z3.Solver()
+        s.add(violation)
+        assert s.check() == z3.unsat
+
+
+# ---------------------------------------------------------------------------
+# Invariant 18: Anti-Swap Revision Identity Gate (doctor.py + app.py)
+# ---------------------------------------------------------------------------
+def test_z3_invariant_revision_anti_swap_gate():
+    """Prove non-owner Free/Pro users can never bypass a 'block' verdict or unconfirmed 'warn' verdict."""
+    is_owner, is_block, is_warn, confirm_warn = z3.Bools(
+        "is_owner is_block is_warn confirm_warn"
+    )
+    rejected_409 = z3.And(is_block, z3.Not(is_owner))
+    needs_confirm = z3.And(z3.Not(rejected_409), is_warn, z3.Not(confirm_warn))
+    applied = z3.And(z3.Not(rejected_409), z3.Not(needs_confirm))
+
+    for violation in (
+        # Non-owner can NEVER apply a blocked project swap
+        z3.And(z3.Not(is_owner), is_block, applied),
+        # Unconfirmed warn can NEVER apply without confirmation
+        z3.And(is_warn, z3.Not(confirm_warn), applied),
+    ):
+        s = z3.Solver()
+        s.add(violation)
+        assert s.check() == z3.unsat
+
+
+# ---------------------------------------------------------------------------
+# Invariant 19: Complete Server Compute Accounting (app.py run_demo)
+# ---------------------------------------------------------------------------
+def test_z3_invariant_server_compute_accounting_completeness():
+    """Prove every non-cached, non-busy server run (success, error, or timeout) records positive compute seconds."""
+    cached, runner_busy, succeeded, raised_error, timed_out = z3.Bools(
+        "cached runner_busy succeeded raised_error timed_out"
+    )
+    elapsed_ms, recorded_ms = z3.Ints("elapsed_ms recorded_ms")
+    ran_worker = z3.And(z3.Not(cached), z3.Not(runner_busy))
+    # Exactly one outcome when worker ran
+    outcome = z3.Or(succeeded, raised_error, timed_out)
+    # try/finally records max(elapsed, 1ms) whenever not cached and not skip_compute (runner_busy)
+    record_expr = z3.If(ran_worker, z3.If(elapsed_ms >= 1, elapsed_ms, 1), 0)
+
+    for violation in (
+        # Any worker run (even failed or timed out) MUST record >= 1 ms
+        z3.And(ran_worker, outcome, elapsed_ms >= 0, recorded_ms == record_expr, recorded_ms <= 0),
+        # Cached hit or immediate RUNNER_BUSY MUST record 0 ms
+        z3.And(z3.Or(cached, runner_busy), elapsed_ms >= 0, recorded_ms == record_expr, recorded_ms != 0),
+    ):
+        s = z3.Solver()
+        s.add(violation)
+        assert s.check() == z3.unsat

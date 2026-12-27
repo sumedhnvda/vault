@@ -290,7 +290,23 @@ def run(data):
     return {"items": items[:16]}
 
 
+_ALLOWED_VAULT_ENV = frozenset(
+    {"VAULT_PACKAGES_DIR", "VAULT_WORK_DIR", "VAULT_ASSET_DIR", "VAULT_MODEL_DIR"}
+)
+
+
+def _scrub_host_env():
+    for key in list(os.environ):
+        upper = key.upper()
+        if (
+            (upper.startswith("VAULT_") and key not in _ALLOWED_VAULT_ENV)
+            or upper.startswith(("GOOGLE_", "FIREBASE_", "GCLOUD_"))
+        ):
+            os.environ.pop(key, None)
+
+
 if __name__ == "__main__":
+    _scrub_host_env()
     limits()
     try:
         result = run(json.load(sys.stdin))

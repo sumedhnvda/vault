@@ -27,6 +27,16 @@
       "source": "/@:handle",
       "destination": "https://vault-699927035255.asia-south1.run.app/@:handle",
       "permanent": false
+    },
+    {
+      "source": "/badge/:id.svg",
+      "destination": "https://vault-699927035255.asia-south1.run.app/badge/:id.svg",
+      "permanent": false
+    },
+    {
+      "source": "/cover/:id.png",
+      "destination": "https://vault-699927035255.asia-south1.run.app/cover/:id.png",
+      "permanent": false
     }
   ]
 }

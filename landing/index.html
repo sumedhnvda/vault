@@ -136,6 +136,41 @@ images = digits.images</span></pre>
     </div></div>
   </section>
 
+  <section class="section" id="film" style="--h: 1" aria-labelledby="film-h">
+    <div class="wrap">
+      <div class="grid grid--top">
+        <h2 class="span-5" id="film-h">Watch Vault in 42 seconds</h2>
+        <p class="span-6 start-7 t-lead">Drop a notebook or script, get an interactive demo with live controls, and share your own /@handle link.</p>
+      </div>
+      <div class="ui film-frame">
+        <div class="ui-win__bar"><img src="vault.svg" loading="lazy" alt="" width="20" height="20">Vault <span class="ui-spacer"></span> Launch film · 0:42</div>
+        <div class="film-stage">
+          <video id="vault-film" controls playsinline preload="metadata" poster="media/commercial-poster.webp" aria-label="Vault 42-second product launch film">
+            <source src="media/commercial.mp4" type="video/mp4">
+          </video>
+          <button type="button" class="film-play" id="vault-film-play" aria-label="Play Vault launch film">
+            <svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path d="M7 5.5v13l11-6.5z" fill="currentColor"/></svg>
+            <span>Play with sound</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </section>
+  <script>
+  (()=>{
+    const sec=document.getElementById('film'),v=document.getElementById('vault-film'),b=document.getElementById('vault-film-play');
+    if(!sec||!v||!b)return;
+    const src=v.querySelector('source');
+    const hide=()=>sec.setAttribute('hidden','');
+    if(src)src.addEventListener('error',hide);
+    v.addEventListener('error',hide);
+    b.addEventListener('click',()=>{b.hidden=true;v.play().catch(()=>{b.hidden=false})});
+    v.addEventListener('play',()=>{b.hidden=true});
+    v.addEventListener('pause',()=>{if(v.currentTime===0||v.ended)b.hidden=false});
+    v.addEventListener('ended',()=>{b.hidden=false});
+  })();
+  </script>
+
   <section class="section" id="demo" style="--h: 1" aria-labelledby="demo-h">
     <div class="wrap">
       <div class="grid grid--top">

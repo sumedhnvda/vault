@@ -2109,3 +2109,155 @@ pre {
     width: 14px;
   }
 }
+
+/* Studio review and revision tools */
+.revisions {
+  margin-bottom: 22px;
+  padding: 18px 22px;
+}
+.revisions summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+.revision-fields,
+.ai-review,
+.revision-notice,
+.studio-pins {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.revision-fields {
+  margin: 16px 0 0;
+  border: 0;
+  padding: 0;
+}
+.revision-fields textarea,
+.ai-review pre {
+  font:
+    13px/1.6 ui-monospace,
+    monospace;
+  tab-size: 4;
+}
+.ai-review {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+.ai-review ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  line-height: 1.6;
+}
+.ai-review pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  max-height: 260px;
+  overflow: auto;
+  padding: 12px;
+}
+.studio-pins {
+  margin-block: 20px;
+}
+.editor .studio-pins h3 {
+  margin: 0;
+}
+.doctor :is(div, li, section, label, select),
+.revision-fields > *,
+.modal > *,
+.editor .form > *,
+.editor select {
+  min-width: 0;
+  max-width: 100%;
+}
+.editor-actions,
+.reader-actions,
+.reader-actions > .row,
+.revisions .row,
+.studio-pins .row,
+.ai-review .row {
+  flex-wrap: wrap;
+}
+:is(.revisions, .doctor, .modal, .studio-pins) .btn {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  padding-block: 8px;
+}
+.modal {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.modal .notice img {
+  min-width: 0;
+  max-width: calc(100% - 30px);
+}
+@media (max-width: 540px) {
+  .revisions {
+    padding: 16px;
+  }
+  .revision-fields textarea {
+    padding: 10px;
+  }
+  .editor .designbox {
+    padding: 12px;
+  }
+  .editor .designbox-head > .row {
+    flex-wrap: wrap;
+  }
+  .editor .designbox :is(input, select, textarea) {
+    min-width: 0;
+  }
+  .editor .designbox .btn {
+    white-space: normal;
+  }
+  .editor .design-badge {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .editor .files code {
+    overflow-wrap: anywhere;
+  }
+}
+
+.examples {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--gray);
+}
+.examples strong {
+  margin-right: 4px;
+  font-weight: 560;
+}
+.examples button {
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  padding: 7px 12px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.examples button:hover,
+.examples button[aria-pressed="true"] {
+  color: var(--brand);
+  border-color: var(--brand);
+  background: var(--tint);
+}
+
+@media (max-width: 380px) {
+  .editor .doctor select {
+    font-size: 13px;
+    padding-inline: 7px;
+  }
+}

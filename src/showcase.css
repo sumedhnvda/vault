@@ -619,3 +619,115 @@ main:has(.reader) {
   opacity: 0;
   cursor: pointer;
 }
+
+/* Reader, saved examples and live run controls */
+.reader .engine-pill {
+  color: var(--gray);
+}
+#root:has(.embed-view) > :is(header, .skip) {
+  display: none;
+}
+main.wrap:has(.embed-view) {
+  width: min(1184px, 94%);
+  padding: 14px 0;
+}
+.embed-view > .row {
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.embed-view h1 {
+  font-size: 21px;
+}
+.embed-view a,
+.visitor-keys a {
+  color: var(--brand);
+  font-weight: 560;
+  font-size: 13px;
+}
+.embed-view .engine-pill {
+  margin-bottom: 12px;
+}
+.result-content,
+.recovery,
+.showcase .visitor-keys {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 14px;
+  overflow-wrap: anywhere;
+}
+.showcase .visitor-keys {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: 14px;
+  padding: 18px;
+  margin-bottom: 18px;
+}
+.visitor-keys a {
+  display: inline-block;
+  margin-top: 8px;
+}
+.visitor-keys :is(label, input, div) {
+  min-width: 0;
+}
+.result-content :is(.btn, .row) {
+  white-space: normal;
+  flex-wrap: wrap;
+}
+.result-content .btn {
+  min-height: 36px;
+  height: auto;
+  padding-block: 8px;
+}
+.result-content .row > * {
+  min-width: 0;
+}
+.result-content .pager,
+.result-content .compare {
+  flex-wrap: nowrap;
+}
+@media (max-width: 460px) {
+  .reader .modes {
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .reader-actions {
+    row-gap: 14px;
+  }
+  .reader .recorded {
+    padding: 16px;
+  }
+  .reader .compare button {
+    font-size: 12px;
+    padding-inline: 6px;
+  }
+  .showcase .btn {
+    white-space: normal;
+  }
+}
+.example-inputs {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+}
+.example-inputs dt {
+  font-size: 12px;
+  color: var(--gray);
+}
+.example-inputs dd {
+  margin: 4px 0 0;
+}
+
+.pin-editor {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.pin-editor input,
+.readouts > div,
+.readouts strong,
+.readouts small {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

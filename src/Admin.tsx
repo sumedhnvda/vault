@@ -46,6 +46,9 @@ import {
   signUpWithEmail,
   type Config,
 } from "./firebase";
+import { BadgeModal } from "./BadgeModal";
+import { DoctorPanel, type DoctorReport } from "./DoctorPanel";
+import type { DemoProject } from "./Showcase";
 const Reader = lazy(() => import("./Reader"));
 const msg = (e: unknown) => (e as Error).message;
 type Upload = { file: File; path: string };
@@ -311,6 +314,387 @@ function Importer({
   );
 }
 
+type Account = { uid: string; gemini: string };
+type RevisionNotice = {
+  identity?: { score?: number; message?: string; reason?: string };
+  doctor?: DoctorReport;
+  needs_confirmation?: boolean;
+  code?: string;
+  error?: string;
+};
+
+// Keep account checks on Studio writes. Unlike api(), these two endpoints
+// need access to structured conflict details or the review-only key header.
+async function studioPost(
+  path: string,
+  account: Account,
+  data: FormData | object,
+) {
+  const multipart = data instanceof FormData;
+  const response = await fetch("/api/projects/" + path, {
+    method: "POST",
+    redirect: "error",
+    headers: {
+      "X-Vault": "1",
+      "X-Vault-Account": encodeURIComponent(account.uid),
+      ...(multipart ? {} : { "Content-Type": "application/json" }),
+      ...(path.endsWith("/ai-review") && account.gemini
+        ? { "X-Gemini-Key": account.gemini }
+        : {}),
+    },
+    body: multipart ? data : JSON.stringify(data),
+  });
+  const result = await response.json().catch(() => ({
+    error: "Could not read the response. Reload before trying again.",
+  }));
+  if (
+    (response.status === 409 && result.code === "PROJECT_SWAP_BLOCKED") ||
+    result.needs_confirmation
+  )
+    return result;
+  if (!response.ok || result.error)
+    throw new Error(result.error || "Could not save changes.");
+  return result;
+}
+
+async function notebookEdit(
+  p: DemoProject,
+  cells: NonNullable<Full["files"][number]["cells"]>,
+  index: number,
+  content: string,
+) {
+  const notebook = [];
+  for (const [i, cell] of cells.entries()) {
+    const outputs = [];
+    // Vault stores rasterized notebook images separately. Keep the other
+    // cells intact, but remove stale output from the edited cell.
+    if (i !== index)
+      for (const output of cell.outputs) {
+        if (output.image != null) {
+          const image = new Image();
+          image.src = img(p, output.image);
+          await image.decode();
+          const canvas = document.createElement("canvas");
+          canvas.width = image.naturalWidth;
+          canvas.height = image.naturalHeight;
+          canvas.getContext("2d")!.drawImage(image, 0, 0);
+          outputs.push({
+            output_type: "display_data",
+            metadata: {},
+            data: { "image/png": canvas.toDataURL().split(",")[1] },
+          });
+        } else
+          outputs.push({
+            output_type: "stream",
+            name: "stdout",
+            text: output.text,
+          });
+      }
+    notebook.push({
+      cell_type: cell.kind,
+      source: i === index ? content : cell.source,
+      metadata: {},
+      ...(cell.kind === "code" ? { outputs, execution_count: null } : {}),
+    });
+  }
+  return JSON.stringify({
+    cells: notebook,
+    metadata: {},
+    nbformat: 4,
+    nbformat_minor: 4,
+  });
+}
+
+function Revisions({
+  p,
+  account,
+  busy,
+  lock,
+  applied,
+}: {
+  p: DemoProject;
+  account: Account;
+  busy: boolean;
+  lock: (v: boolean) => void;
+  applied: (project: DemoProject) => void;
+}) {
+  const choices = p.files.filter(
+    (f) => typeof f.text === "string" || f.cells?.length,
+  );
+  const [mode, setMode] = useState<"file" | "bundle">(
+    choices.length ? "file" : "bundle",
+  );
+  const [path, setPath] = useState(choices[0]?.path);
+  const [cell, setCell] = useState(0);
+  const [edits, setEdits] = useState<Record<string, string>>({});
+  const [files, setFiles] = useState<File[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<RevisionNotice>();
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const file = choices.find((f) => f.path === path) || choices[0];
+  const original = file?.cells?.[cell]?.source ?? file?.text ?? "";
+  const key = JSON.stringify([file?.path, cell]);
+  const content = edits[key] ?? original;
+  const blocked = notice?.code === "PROJECT_SWAP_BLOCKED";
+  function resetNotice() {
+    setMessage("");
+    setNotice(undefined);
+    setError("");
+  }
+  async function submit(action: "save" | "confirm" | "rollback") {
+    if (busy) return;
+    resetNotice();
+    setSaving(true);
+    lock(true);
+    let saved = false;
+    try {
+      const path = p.id + "/revisions";
+      const confirm_warn = action === "confirm";
+      let result;
+      if (action === "rollback")
+        result = await studioPost(path + "/rollback", account, {});
+      else if (mode === "file") {
+        const text = file.cells
+          ? await notebookEdit(p, file.cells, cell, content)
+          : content;
+        result = await studioPost(path, account, {
+          mode,
+          path: file.path,
+          content: text,
+          confirm_warn,
+        });
+      } else {
+        const body = new FormData();
+        body.set("mode", "bundle");
+        body.set("confirm_warn", String(confirm_warn));
+        files.forEach((f) => body.append("files", f, f.name));
+        result = await studioPost(path, account, body);
+      }
+      if (result.code === "PROJECT_SWAP_BLOCKED" || result.needs_confirmation) {
+        setNotice(result);
+        return;
+      }
+      saved = true;
+      const next: DemoProject = result.project
+        ? {
+            ...result.project,
+            pauseLiveRuns: p.pauseLiveRuns,
+            notice: p.notice,
+          }
+        : await api("projects/" + p.id);
+      applied(next);
+      setCell(0);
+      setPath(
+        next.files.find((f) => f.path === file?.path)?.path ||
+          next.files[0]?.path,
+      );
+      setFiles([]);
+      if (mode === "file" && action !== "rollback")
+        setEdits((old) => {
+          const remaining = { ...old };
+          delete remaining[key];
+          return remaining;
+        });
+      else setEdits({});
+      setMessage(
+        action === "rollback"
+          ? "Previous revision restored."
+          : "Revision saved. The project link stays the same.",
+      );
+    } catch (e) {
+      setError(
+        saved
+          ? "Revision saved. Reload Studio to view the updated files."
+          : msg(e),
+      );
+    } finally {
+      setSaving(false);
+      lock(false);
+    }
+  }
+  return (
+    <details className="panel revisions">
+      <summary>
+        Revise code {p.revision && <small>· Rev #{p.revision.number}</small>}
+      </summary>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit("save");
+        }}
+      >
+        <fieldset className="revision-fields" disabled={busy}>
+          <div className="row between">
+            <div className="row examples">
+              <button
+                type="button"
+                disabled={!choices.length}
+                aria-pressed={mode === "file"}
+                onClick={() => {
+                  setMode("file");
+                  resetNotice();
+                }}
+              >
+                Quick file edit
+              </button>
+              <button
+                type="button"
+                aria-pressed={mode === "bundle"}
+                onClick={() => {
+                  setMode("bundle");
+                  resetNotice();
+                }}
+              >
+                Upload updated files
+              </button>
+            </div>
+            {p.revision?.can_rollback && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => submit("rollback")}
+              >
+                Rollback to rev #{p.revision.number - 1}
+              </button>
+            )}
+          </div>
+          {mode === "file" && file ? (
+            <>
+              <label>
+                Project file
+                <select
+                  value={file.path}
+                  onChange={(e) => {
+                    setPath(e.target.value);
+                    setCell(0);
+                    resetNotice();
+                  }}
+                >
+                  {choices.map((f) => (
+                    <option key={f.path}>{f.path}</option>
+                  ))}
+                </select>
+              </label>
+              {file.cells && (
+                <label>
+                  Notebook cell
+                  <select
+                    value={cell}
+                    onChange={(e) => {
+                      setCell(Number(e.target.value));
+                      resetNotice();
+                    }}
+                  >
+                    {file.cells.map((c, i) => (
+                      <option value={i} key={i}>
+                        Cell {i + 1} · {c.kind}
+                      </option>
+                    ))}
+                  </select>
+                  <small>
+                    Saving clears the edited cell’s previous output.
+                  </small>
+                </label>
+              )}
+              <textarea
+                aria-label="File contents"
+                spellCheck={false}
+                rows={14}
+                value={content}
+                onChange={(e) => {
+                  setEdits({ ...edits, [key]: e.target.value });
+                  resetNotice();
+                }}
+              />
+            </>
+          ) : (
+            <label
+              className="drop"
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                if (!busy) {
+                  setFiles(Array.from(e.dataTransfer.files));
+                  resetNotice();
+                }
+              }}
+            >
+              <CloudUpload /> Drop replacement Python files, notebooks or a ZIP
+              here
+              <input
+                type="file"
+                multiple
+                accept=".py,.ipynb,.zip"
+                onChange={(e) => {
+                  setFiles(Array.from(e.target.files || []));
+                  e.target.value = "";
+                  resetNotice();
+                }}
+              />
+              {files.map((f, i) => (
+                <code key={i}>{f.name}</code>
+              ))}
+            </label>
+          )}
+          <p>
+            Saving applies this{" "}
+            {mode === "file" ? (file?.cells ? "cell" : "file") : "bundle"}{" "}
+            immediately{p.published ? " to the published project" : ""}. Project
+            settings are saved separately.
+          </p>
+          {notice && (
+            <div className="notice revision-notice" role="alert">
+              <strong>
+                {blocked
+                  ? "This looks like a different project. No files were changed."
+                  : "This revision makes substantial changes. Review before applying."}
+              </strong>
+              <p>
+                {notice.identity?.message ||
+                  notice.identity?.reason ||
+                  notice.error}
+              </p>
+              {notice.identity?.score != null && (
+                <p>Similarity · {Math.round(notice.identity.score * 100)}%</p>
+              )}
+              {notice.doctor && <DoctorPanel report={notice.doctor} />}
+            </div>
+          )}
+          {message && <p role="status">{message}</p>}
+          {error && (
+            <p role="alert" className="error">
+              {error}
+            </p>
+          )}
+          <div className="row end">
+            {notice?.needs_confirmation && !blocked ? (
+              <button
+                className="btn primary"
+                type="button"
+                onClick={() => submit("confirm")}
+              >
+                Confirm &amp; apply revision
+              </button>
+            ) : (
+              <button
+                className="btn primary"
+                disabled={
+                  busy ||
+                  blocked ||
+                  (mode === "file" ? content === original : files.length === 0)
+                }
+              >
+                {saving ? "Saving…" : "Save revision"}
+              </button>
+            )}
+          </div>
+        </fieldset>
+      </form>
+    </details>
+  );
+}
+
 function Editor({
   designer,
   account,
@@ -320,7 +704,7 @@ function Editor({
 }: {
   designer: boolean;
   account: { uid: string; gemini: string };
-  initial: Full;
+  initial: DemoProject;
   back: () => void;
   reload: Reload;
 }) {
@@ -335,6 +719,28 @@ function Editor({
     [painting, setPainting] = useState(false),
     [uploadingCover, setUploadingCover] = useState(false),
     [coverDrag, setCoverDrag] = useState(false);
+  const [badge, setBadge] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
+  const [reviewError, setReviewError] = useState("");
+  async function review() {
+    setReviewError("");
+    setReviewing(true);
+    set(true);
+    try {
+      const result = await studioPost(p.id + "/ai-review", account, {});
+      change((old) => ({
+        ...old,
+        ai_review: result.ai_review ?? result.review ?? result,
+        ai_review_used:
+          result.ai_review_used ?? (!account.gemini || old.ai_review_used),
+      }));
+    } catch (e) {
+      setReviewError(msg(e));
+    } finally {
+      set(false);
+      setReviewing(false);
+    }
+  }
   const coverInput = useRef<HTMLInputElement>(null);
   async function uploadCustomCover(file: File) {
     if (!file.type.startsWith("image/"))
@@ -416,6 +822,8 @@ function Editor({
           cover,
           published,
           live: !!p.live,
+          engine_mode: p.engine_mode ?? "auto",
+          api_mode: p.api_mode ?? "saved",
           useDesign: !!p.design,
           entry: p.demo.entry,
           models: linkedModels,
@@ -450,7 +858,13 @@ function Editor({
           Back to editor
         </button>
         <Suspense fallback={<p>Loading preview…</p>}>
-          <Reader id={p.id} preview={data} />
+          <Reader
+            id={p.id}
+            preview={data}
+            onPinsChange={(pinned_runs) =>
+              change((old) => ({ ...old, pinned_runs }))
+            }
+          />
         </Suspense>
       </>
     );
@@ -462,17 +876,51 @@ function Editor({
       </button>
       <div className="row between section">
         <h1>{p.published ? "Edit project" : "Review draft"}</h1>
-        <button
-          className="btn"
-          onClick={() => {
-            show(true);
-            scrollTo(0, 0);
-          }}
-        >
-          <Eye />
-          Preview
-        </button>
+        <div className="row editor-actions">
+          {p.published && (
+            <button className="btn" onClick={() => setBadge(true)}>
+              GitHub Badge / Embed
+            </button>
+          )}
+          <button
+            className="btn"
+            onClick={() => {
+              show(true);
+              scrollTo(0, 0);
+            }}
+          >
+            <Eye />
+            Preview
+          </button>
+        </div>
       </div>
+      <BadgeModal
+        open={badge}
+        onClose={() => setBadge(false)}
+        projectId={p.id}
+        title={p.title}
+        publicOrigin="https://vault.sumedhnavuda.com"
+        isPublished={p.published}
+      />
+      <Revisions
+        p={p}
+        account={account}
+        busy={busy}
+        lock={set}
+        applied={(next) => {
+          change((old) => ({
+            ...next,
+            title: old.title,
+            category: old.category,
+            summary: old.summary,
+            live: old.live,
+            engine_mode: old.engine_mode,
+            api_mode: old.api_mode,
+          }));
+          setReviewError("");
+          reload();
+        }}
+      />
       <form
         className="editor"
         onSubmit={(e) => {
@@ -515,6 +963,35 @@ function Editor({
             Tools and libraries (comma-separated)
             <input value={tags} onChange={(e) => setTags(e.target.value)} />
           </label>
+          {p.doctor && (
+            <>
+              <DoctorPanel
+                report={{
+                  ...p.doctor,
+                  api_requirements:
+                    p.api_requirements ?? p.doctor.api_requirements,
+                }}
+                engineMode={p.engine_mode}
+                onEngineModeChange={(engine_mode) =>
+                  change({ ...p, engine_mode })
+                }
+                apiMode={p.api_mode}
+                onApiModeChange={(api_mode) => change({ ...p, api_mode })}
+                aiReview={p.ai_review}
+                aiReviewUsed={p.ai_review_used}
+                aiReviewLoading={reviewing}
+                canRunAiReview={
+                  !busy && (!!account.gemini || !p.ai_review_used)
+                }
+                onRunAiReview={review}
+              />
+              {reviewError && (
+                <p className="error" role="alert">
+                  {reviewError}
+                </p>
+              )}
+            </>
+          )}
           <label className="live-switch">
             <input
               type="checkbox"
@@ -555,7 +1032,9 @@ function Editor({
                 </select>
               </label>
               <p>
-                {p.available
+                {p.available ||
+                (p.engine_mode !== "server" &&
+                  p.doctor?.engine.eligible_browser)
                   ? "Preview the demo and try its controls before publishing. Only enable runs for code you trust."
                   : "The demo runtime is unavailable. Visitors will see saved results."}
               </p>
@@ -913,6 +1392,48 @@ function Editor({
                     <img src={img(p, i)} alt="" />
                   )}
                 </button>
+              ))}
+            </div>
+          )}
+          {!!p.pinned_runs?.length && (
+            <div className="studio-pins">
+              <h3>Saved examples</h3>
+              {p.pinned_runs.map((pin, i) => (
+                <div key={pin.id} className="row between">
+                  <span>{pin.label || "Example " + (i + 1)}</span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="btn"
+                    onClick={async () => {
+                      set(true);
+                      err("");
+                      try {
+                        await api(
+                          "projects/" +
+                            p.id +
+                            "/pins/" +
+                            encodeURIComponent(pin.id),
+                          "DELETE",
+                          undefined,
+                          account,
+                        );
+                        change((old) => ({
+                          ...old,
+                          pinned_runs: old.pinned_runs?.filter(
+                            (x) => x.id !== pin.id,
+                          ),
+                        }));
+                      } catch (e) {
+                        err(msg(e));
+                      } finally {
+                        set(false);
+                      }
+                    }}
+                  >
+                    Remove pin
+                  </button>
+                </div>
               ))}
             </div>
           )}

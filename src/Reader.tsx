@@ -1,4 +1,10 @@
-import Showcase, { introText } from "./Showcase";
+import { BadgeModal } from "./BadgeModal";
+import Showcase, {
+  introText,
+  demoEngine,
+  type DemoProject,
+  type PinnedRun,
+} from "./Showcase";
 import { useEffect, useState, useMemo } from "react";
 import {
   ArrowLeft,
@@ -208,11 +214,16 @@ function FileView({
 export default function Reader({
   id,
   preview,
+  onPinsChange,
 }: {
   id: string;
-  preview?: Full;
+  preview?: DemoProject;
+  onPinsChange?: (pins: PinnedRun[]) => void;
 }) {
-  const [p, set] = useState<Full | undefined>(preview);
+  const [p, set] = useState<DemoProject | undefined>(preview);
+  const [badge, setBadge] = useState(false);
+  const query = new URLSearchParams(location.search);
+  const embed = !preview && query.get("embed") === "1";
   const [error, err] = useState("");
   const [index, update] = useState<number>();
   const [source, toggle] = useState(false);
@@ -234,6 +245,8 @@ export default function Reader({
   useEffect(() => {
     if (p && !preview) document.title = p.title + " · Vault";
   }, [p, preview]);
+  if (embed && (!p || error))
+    return <div className="embed-view">{error || "Opening project…"}</div>;
   if (error)
     return (
       <div className="empty">
@@ -244,13 +257,54 @@ export default function Reader({
       </div>
     );
   if (!p) return <p>Opening project…</p>;
+  const engine = demoEngine(p);
+  const enginePill = engine && (
+    <span className="design-badge engine-pill">
+      {engine === "browser" ? "Runs in your browser (WASM)" : "Cloud Sandbox"}
+    </span>
+  );
+  const showcase = (
+    <Showcase
+      p={p}
+      canPin={!embed && !!p.canEdit}
+      onPinsChange={onPinsChange}
+    />
+  );
+  if (embed) {
+    query.delete("embed");
+    return (
+      <div className="reader embed-view">
+        <div className="row between">
+          <h1>{p.title}</h1>
+          <a
+            href={
+              "/project/" +
+              encodeURIComponent(p.id) +
+              (query.size ? "?" + query.toString() : "")
+            }
+            onClick={(e) => {
+              const latest = new URL(location.href);
+              latest.searchParams.delete("embed");
+              e.currentTarget.href = latest.href;
+            }}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Open on Vault ↗
+          </a>
+        </div>
+        {enginePill}
+        {showcase}
+      </div>
+    );
+  }
   const readme = p.files.findIndex((f) => /(^|\/)readme\.md$/i.test(f.path));
   const selected = index ?? (readme >= 0 ? readme : 0);
   const file = p.files[selected];
   return (
     <div className="reader">
       {!preview && (
-        <div className="row between">
+        <div className="row between reader-actions">
           <Link
             className="back"
             to={p.ownerHandle ? "/@" + p.ownerHandle : "/"}
@@ -259,6 +313,16 @@ export default function Reader({
             {p.ownerName || "Explore"}
           </Link>
           <div className="row">
+            {p.published && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setBadge(true)}
+              >
+                <CodeXml />
+                GitHub Badge / Embed
+              </button>
+            )}
             {p.canEdit && (
               <>
                 <Link to="/studio" className="btn">
@@ -278,6 +342,7 @@ export default function Reader({
         <div className="row">
           <Category name={p.category} />
           <CreatorLink p={p} />
+          {enginePill}
           {!p.published && <small>Private draft</small>}
         </div>
         <h1>{p.title}</h1>
@@ -286,7 +351,7 @@ export default function Reader({
       <div className="modes row">
         <button aria-pressed={!source} onClick={() => toggle(false)}>
           <CirclePlay />
-          {p.live && p.available && !p.pauseLiveRuns ? "Try it" : "Showcase"}
+          {engine ? "Try it" : "Showcase"}
         </button>
         <button aria-pressed={source} onClick={() => toggle(true)}>
           <CodeXml />
@@ -294,9 +359,15 @@ export default function Reader({
         </button>
         {source && <Tags tags={p.tags} />}
       </div>
-      <div hidden={source}>
-        <Showcase p={p} />
-      </div>
+      <div hidden={source}>{showcase}</div>
+      <BadgeModal
+        open={badge}
+        onClose={() => setBadge(false)}
+        projectId={id}
+        title={p.title}
+        publicOrigin="https://vault.sumedhnavuda.com"
+        isPublished={p.published}
+      />
       {source && (
         <div className="workspace">
           <aside>

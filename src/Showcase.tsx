@@ -29,9 +29,113 @@ import {
   type ModelStatus,
   type Value,
 } from "./common";
+import {
+  isBrowserRuntimeSupported,
+  runInBrowser,
+  type BrowserRunRequest,
+} from "./pyodideRunner";
+import type {
+  ApiMode,
+  ApiRequirement,
+  DoctorReport,
+  EngineMode,
+  AiReview,
+} from "./DoctorPanel";
+import { ReceiptBar, type ExecutionReceipt } from "./ReceiptBar";
 import "./showcase.css";
 
 type Output = { text?: string; png?: string; image?: string; caption?: string };
+export type PinnedRun = {
+  id: string;
+  label: string;
+  inputs?: Record<string, Value>;
+  values?: Record<string, Value>;
+  outputs?: Output[];
+  items?: Output[];
+  receipt?: ExecutionReceipt;
+};
+export type DemoProject = Full & {
+  doctor?: DoctorReport;
+  ai_review?: AiReview | null;
+  ai_review_used?: boolean;
+  api_requirements?: ApiRequirement[];
+  api_mode?: ApiMode;
+  engine_mode?: EngineMode;
+  revision?: { number: number; hash?: string; can_rollback: boolean };
+  pinned_runs?: PinnedRun[];
+};
+
+// Pins are supplied by project creators. Do not interpret arbitrary
+// fields as Vault image paths or pass non-scalar data to React.
+function safePins(pins: PinnedRun[] = []): PinnedRun[] {
+  return pins.map((pin) => {
+    const outputs = (pin.outputs || pin.items || []).flatMap(
+      (item): Output[] => {
+        if (typeof item.text === "string") return [{ text: item.text }];
+        const caption =
+          typeof item.caption === "string" ? item.caption : undefined;
+        if (typeof item.png === "string") return [{ png: item.png, caption }];
+        if (typeof item.image === "string" && /^\d+$/.test(item.image))
+          return [{ image: item.image, caption }];
+        return [];
+      },
+    );
+    return { ...pin, outputs };
+  });
+}
+
+function requirements(p: DemoProject) {
+  return p.api_requirements ?? p.doctor?.api_requirements ?? [];
+}
+export function demoEngine(p: DemoProject) {
+  if (!p.live || (requirements(p).length && p.api_mode !== "visitor"))
+    return null;
+  if (
+    p.engine_mode !== "server" &&
+    p.doctor?.engine.eligible_browser &&
+    isBrowserRuntimeSupported()
+  )
+    return "browser";
+  return p.available && !p.pauseLiveRuns ? "server" : null;
+}
+function storedKey(name: string) {
+  try {
+    return sessionStorage.getItem("vault_api_key_" + name) || "";
+  } catch {
+    return "";
+  }
+}
+
+async function runCloud(
+  id: string,
+  body: FormData,
+  keys: Record<string, string>,
+  signal: AbortSignal,
+) {
+  const res = await fetch("/api/projects/" + id + "/run", {
+    method: "POST",
+    body,
+    signal,
+    redirect: "error",
+    headers: {
+      "X-Vault": "1",
+      ...(Object.keys(keys).length
+        ? { "X-Vault-Api-Keys": JSON.stringify(keys) }
+        : {}),
+    },
+  });
+  const result = await res
+    .json()
+    .catch(() => ({ error: "Vault could not read the result." }));
+  if (!res.ok || result.error)
+    throw new ApiError(
+      result.error || "Could not run this demo.",
+      res.status,
+      result.code,
+    );
+  return result;
+}
+
 function plainGuide(p: Full) {
   const file = p.files.find((f) => f.path === p.demo.entry);
   const names = [
@@ -53,9 +157,7 @@ function plainGuide(p: Full) {
   return p.summary;
 }
 export function introText(p: Full) {
-  return p.live && p.available
-    ? p.design?.layout.intro || plainGuide(p)
-    : p.summary;
+  return demoEngine(p) ? p.design?.layout.intro || plainGuide(p) : p.summary;
 }
 
 function Drawing({
@@ -197,6 +299,7 @@ function Stage({
   items,
   busy,
   error,
+  progress,
   ran,
   stale,
   original,
@@ -205,6 +308,7 @@ function Stage({
   items: Output[];
   busy: boolean;
   error: string;
+  progress: string;
   ran: boolean;
   stale: boolean;
   original?: string;
@@ -293,7 +397,7 @@ function Stage({
       {busy ? (
         <div className="waiting">
           <LoaderCircle className="spin" />
-          <p>Running the project with your inputs…</p>
+          <p>{progress || "Running the project with your inputs…"}</p>
         </div>
       ) : (
         <>
@@ -382,11 +486,51 @@ function Stage({
   );
 }
 
-export default function Showcase({ p }: { p: Full }) {
+export default function Showcase({
+  p,
+  canPin = false,
+  onPinsChange,
+}: {
+  p: DemoProject;
+  canPin?: boolean;
+  onPinsChange?: (pins: PinnedRun[]) => void;
+}) {
   const spec = p.demo;
-  const initial = () =>
-    Object.fromEntries(spec.fields.map((f) => [f.name, f.value]));
-  const [values, set] = useState<Record<string, Value>>(initial);
+  const engine = demoEngine(p);
+  const browser = engine === "browser";
+  const required = requirements(p);
+  const savedOnly = !!required.length && p.api_mode !== "visitor";
+  const [keys, setKeys] = useState<Record<string, string>>(() =>
+    Object.fromEntries(
+      required.map(({ env_var }) => [env_var, storedKey(env_var)]),
+    ),
+  );
+  const [trusted, setTrusted] = useState(false);
+  const [pins, setPins] = useState(() => safePins(p.pinned_runs));
+  const [selected, choose] = useState<PinnedRun | undefined>(() => {
+    const id = new URLSearchParams(location.search).get("example");
+    return pins.find((pin) => pin.id === id) || pins[0];
+  });
+  const initial = (pin?: PinnedRun) => {
+    const supplied = pin?.inputs ?? pin?.values;
+    return Object.fromEntries(
+      spec.fields.map((f) => {
+        const value = supplied?.[f.name];
+        return [f.name, typeof value === typeof f.value ? value! : f.value];
+      }),
+    );
+  };
+  const [values, set] = useState<Record<string, Value>>(() =>
+    initial(selected),
+  );
+  const [receipt, setReceipt] = useState<ExecutionReceipt>();
+  const [progress, setProgress] = useState("");
+  const [recovery, setRecovery] = useState<"busy" | "fallback">();
+  const [pinning, setPinning] = useState(false);
+  const [pinLabel, setPinLabel] = useState<string>();
+  const [pinError, setPinError] = useState("");
+  const controller = useRef<AbortController | null>(null);
+  useEffect(() => () => controller.current?.abort(), []);
   const [photo, upload] = useState<File>();
   const [preview, url] = useState("");
   const [canvas, ink] = useState<HTMLCanvasElement | null>(null);
@@ -403,17 +547,17 @@ export default function Showcase({ p }: { p: Full }) {
   const [downloading, setDownloading] = useState(false);
   const [modelError, setModelError] = useState("");
   const [highLoad, setHighLoad] = useState("");
-  const paused = p.pauseLiveRuns || !!highLoad;
-  const banner = p.notice && (
+  const paused = !browser && (p.pauseLiveRuns || !!highLoad);
+  const banner = ((browser && highLoad) || p.notice) && (
     <p className="notice guard-banner" role="status">
-      {p.notice}
+      {(browser && highLoad) || p.notice}
     </p>
   );
   useEffect(() => {
     setModelStatus(p.modelStatus || []);
   }, [p.id, p.modelStatus]);
   const uncachedModels = modelStatus.filter((m) => !m.cached);
-  const needsModelDownload = uncachedModels.length > 0;
+  const needsModelDownload = !browser && uncachedModels.length > 0;
   async function acceptDownload() {
     if (downloading) return;
     setDownloading(true);
@@ -431,7 +575,7 @@ export default function Showcase({ p }: { p: Full }) {
   }
   const source =
     preview || (spec.example != null ? img(p, spec.example) : undefined);
-  const active = !!p.live && p.available;
+  const active = !!engine;
   useEffect(() => {
     if (!photo) {
       url("");
@@ -442,28 +586,76 @@ export default function Showcase({ p }: { p: Full }) {
     return () => URL.revokeObjectURL(src);
   }, [photo]);
   function dirty() {
+    setRecovery(undefined);
     setStale(true);
+    setPinLabel(undefined);
     err("");
   }
   function change(name: string, value: Value) {
     set((old) => ({ ...old, [name]: value }));
     dirty();
   }
-  function reset() {
-    set(initial());
+  function syncExampleUrl(id?: string) {
+    if (!location.pathname.startsWith("/project/")) return;
+    const url = new URL(location.href);
+    if (id) url.searchParams.set("example", id);
+    else url.searchParams.delete("example");
+    history.replaceState(history.state, "", url);
+  }
+  function selectExample(pin?: PinnedRun) {
+    if (busy || pinning) return;
+    choose(pin);
+    set(initial(pin));
     upload(undefined);
     ink(null);
     report(null);
+    setReceipt(undefined);
     setStale(false);
+    setRecovery(undefined);
+    setPinError("");
+    setPinLabel(undefined);
     err("");
     bump((r) => r + 1);
+    syncExampleUrl(pin?.id);
   }
-  async function run() {
-    if (busy) return;
-    const body = new FormData();
-    body.set("entry", spec.entry);
-    body.set("values", JSON.stringify(values));
-    if (photo) body.set("photo", photo);
+  async function updatePin(remove?: PinnedRun) {
+    if (pinning || busy) return;
+    setPinning(true);
+    setPinError("");
+    try {
+      const path = "projects/" + p.id + "/pins";
+      const result = remove
+        ? await api(path + "/" + encodeURIComponent(remove.id), "DELETE")
+        : await api(path, "POST", {
+            label: pinLabel?.trim() || "Example " + (pins.length + 1),
+            values,
+            outputs: items,
+            receipt,
+          });
+      const updated = safePins(result.pinned_runs);
+      setPins(updated);
+      onPinsChange?.(updated);
+      selectExample(
+        remove
+          ? updated[0]
+          : updated.find((pin) => !pins.some((old) => old.id === pin.id)) ||
+              updated[0],
+      );
+    } catch (e) {
+      setPinError((e as Error).message);
+    } finally {
+      setPinning(false);
+    }
+  }
+  async function run(useBrowser = browser) {
+    if (busy || pinning || !active || needsModelDownload) return;
+    if (
+      required.length &&
+      (!trusted || required.some((r) => !keys[r.env_var]?.trim()))
+    ) {
+      err("Enter the required keys and confirm you trust this project first.");
+      return;
+    }
     if (spec.media === "drawing" && !canvas) {
       err("Draw something first.");
       return;
@@ -472,17 +664,92 @@ export default function Showcase({ p }: { p: Full }) {
       err("Choose an image first.");
       return;
     }
+    const { signal } = (controller.current = new AbortController());
+    const env = Object.fromEntries(
+      required.map(({ env_var }) => [env_var, keys[env_var].trim()]),
+    );
     wait(true);
     err("");
+    setRecovery(undefined);
+    setPinError("");
+    setPinLabel(undefined);
+    setProgress(useBrowser ? "Starting browser Python..." : "");
+    let initializing = useBrowser;
     try {
-      if (canvas) {
-        const file = await new Promise<Blob | null>((res) =>
-          canvas.toBlob(res),
+      let media: Blob | null = photo || null;
+      if (canvas)
+        media = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve),
         );
-        if (file) body.set("photo", file, "drawing.png");
+      if (useBrowser) {
+        const bundle: Pick<
+          BrowserRunRequest,
+          "blocks" | "files" | "notebook" | "packages"
+        > & {
+          controls?: BrowserRunRequest["spec"];
+          revision?: string;
+        } = await api("projects/" + p.id + "/bundle");
+        if (
+          bundle.revision &&
+          p.revision?.hash &&
+          bundle.revision !== p.revision.hash
+        ) {
+          initializing = false;
+          throw new Error(
+            "The project changed. Reload before running the new version.",
+          );
+        }
+        // Studio can preview an entry point before the creator saves it.
+        const override =
+          p.canEdit && bundle.controls?.entry !== spec.entry
+            ? p.files.find((f) => f.path === spec.entry)
+            : undefined;
+        if (!media && spec.media && source) {
+          const image = await fetch(source, { signal, redirect: "error" });
+          if (!image.ok) throw new Error("Could not open the example image.");
+          media = await image.blob();
+        }
+        const result = await runInBrowser(
+          {
+            blocks: override
+              ? (override.cells
+                  ?.filter((c) => c.kind === "code")
+                  .map((c) => c.source) ?? [override.text || ""])
+              : bundle.blocks,
+            files: bundle.files || [],
+            packages: bundle.packages || p.doctor!.engine.pyodide_packages,
+            spec: override ? spec : bundle.controls || spec,
+            notebook: override ? !!override.cells : bundle.notebook,
+            projectRev: bundle.revision || p.revision?.hash,
+            values: media ? { ...values, _vault_input: media } : values,
+            env,
+            allowNetwork: required.length > 0,
+          },
+          ({ status, detail }) => {
+            if (status === "running") initializing = false;
+            setProgress(detail);
+          },
+          signal,
+        );
+        report(
+          result.outputs.map((output) =>
+            output.kind === "text"
+              ? { text: output.text }
+              : { png: output.png, caption: output.caption },
+          ),
+        );
+        setReceipt(result.receipt);
+      } else {
+        const body = new FormData();
+        body.set("entry", spec.entry);
+        body.set("values", JSON.stringify(values));
+        if (media) body.set("photo", media, photo?.name || "drawing.png");
+        const response = await runCloud(p.id, body, env, signal);
+        report(response.items);
+        setReceipt(response.receipt || { provenance: "live_server" });
       }
-      const response = await api("projects/" + p.id + "/run", "POST", body);
-      report(response.items);
+      syncExampleUrl();
+      choose(undefined);
       setStale(false);
       count((x) => x + 1);
       requestAnimationFrame(() => {
@@ -492,25 +759,149 @@ export default function Showcase({ p }: { p: Full }) {
           stage?.scrollIntoView({ block: "start", behavior: "smooth" });
       });
     } catch (e) {
+      if (signal.aborted) return;
       if (e instanceof ApiError && e.code === "HIGH_LOAD")
         setHighLoad(e.message);
-      else err((e as Error).message);
+      else if (
+        e instanceof ApiError &&
+        e.status === 503 &&
+        e.code === "RUNNER_BUSY"
+      )
+        setRecovery("busy");
+      else {
+        if (initializing && p.available && !p.pauseLiveRuns && !highLoad)
+          setRecovery("fallback");
+        err((e as Error).message);
+      }
     } finally {
       wait(false);
     }
   }
   const example = saved(p);
+  const shown = items || selected?.outputs || selected?.items || example;
   const stage = (
-    <Stage
-      key={runs + "-" + (items !== null)}
-      p={p}
-      items={items || example}
-      busy={busy}
-      error={error}
-      ran={items !== null}
-      stale={stale}
-      original={source}
-    />
+    <div className="result-content">
+      {!active && selected && spec.fields.length > 0 && (
+        <dl className="example-inputs">
+          {spec.fields.map((field) => (
+            <div key={field.name}>
+              <dt>{field.label}</dt>
+              <dd>{String(values[field.name])}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {pins.length > 0 && (
+        <div className="examples" role="group" aria-label="Saved examples">
+          <strong>Saved examples</strong>
+          {pins.map((pin, i) => (
+            <button
+              key={pin.id}
+              type="button"
+              aria-pressed={pin.id === selected?.id}
+              disabled={pinning}
+              onClick={() => selectExample(pin)}
+            >
+              {pin.label || "Example " + (i + 1)}
+            </button>
+          ))}
+          {canPin && selected && (
+            <button
+              type="button"
+              disabled={pinning}
+              onClick={() => updatePin(selected)}
+            >
+              Remove pin
+            </button>
+          )}
+        </div>
+      )}
+      {recovery && (
+        <div className="notice recovery" role="status">
+          <p>
+            {recovery === "busy"
+              ? "The Cloud Sandbox is busy. Your inputs are still here."
+              : error}
+          </p>
+          <button type="button" className="btn" onClick={() => run(false)}>
+            {recovery === "busy" ? "Try again" : "Run on Cloud Sandbox instead"}
+          </button>
+        </div>
+      )}
+      <Stage
+        key={runs + "-" + selected?.id + "-" + (items !== null)}
+        p={p}
+        items={shown}
+        busy={busy}
+        progress={progress}
+        error={recovery ? "" : error}
+        ran={items !== null}
+        stale={stale}
+        original={source}
+      />
+      {!busy && (shown.length > 0 || items) && (
+        <ReceiptBar
+          provenance={
+            items
+              ? receipt?.provenance || "live_server"
+              : selected
+                ? "recorded"
+                : "notebook"
+          }
+          receipt={receipt || selected?.receipt}
+          canPin={canPin && !!items?.length && !stale && pinLabel === undefined}
+          onPin={() => setPinLabel("")}
+          pinning={pinning}
+          pinnedLabel={selected?.label}
+        />
+      )}
+      {pinLabel !== undefined && !busy && (
+        <div className="pin-editor notice">
+          <label>
+            Example name (optional)
+            <input
+              autoFocus
+              maxLength={60}
+              value={pinLabel}
+              onChange={(e) => setPinLabel(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  updatePin();
+                }
+                if (e.key === "Escape") setPinLabel(undefined);
+              }}
+            />
+          </label>
+          <p>
+            Visitors will see these inputs and outputs. Check for private
+            information before saving.
+          </p>
+          <div className="row end">
+            <button
+              className="btn"
+              type="button"
+              onClick={() => setPinLabel(undefined)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={pinning}
+              onClick={() => updatePin()}
+            >
+              {pinning ? "Saving…" : "Save example"}
+            </button>
+          </div>
+        </div>
+      )}
+      {pinError && (
+        <p className="error" role="alert">
+          {pinError}
+        </p>
+      )}
+    </div>
   );
   if (!active || paused)
     return (
@@ -518,14 +909,16 @@ export default function Showcase({ p }: { p: Full }) {
         {banner}
         <h2>Project walkthrough</h2>
         <p role="status">
-          {paused && p.live
-            ? highLoad ||
-              "Live runs and model downloads are temporarily paused. You can still view saved outputs and read the code. Please check back in a few minutes."
-            : p.live
-              ? "Live runs are unavailable here."
-              : "This project is presented as a walkthrough."}
+          {savedOnly
+            ? "This demo displays saved results without live API calls."
+            : paused && p.live
+              ? highLoad ||
+                "Live runs and model downloads are temporarily paused. You can still view saved outputs and read the code. Please check back in a few minutes."
+              : p.live
+                ? "Live runs are unavailable here."
+                : "This project is presented as a walkthrough."}
         </p>
-        {(items || example.length > 0) && stage}
+        {(items || shown.length > 0 || pins.length > 0) && stage}
         <div className="how">
           {p.files
             .flatMap((f) => f.cells?.filter((c) => c.kind === "markdown") || [])
@@ -566,7 +959,7 @@ export default function Showcase({ p }: { p: Full }) {
           <button
             className="icon"
             type="button"
-            onClick={reset}
+            onClick={() => selectExample()}
             title="Reset inputs"
             aria-label="Reset inputs"
           >
@@ -775,6 +1168,61 @@ export default function Showcase({ p }: { p: Full }) {
       }}
     >
       {banner}
+      {required.length > 0 && (
+        <fieldset className="visitor-keys" disabled={busy || pinning}>
+          <strong>Use your own API key</strong>
+          <p>
+            Stored only in your browser session — never saved on Vault.{" "}
+            {browser
+              ? "This project can read your key during the run."
+              : "Your key is sent to the Cloud Sandbox for this run."}{" "}
+            Provider charges may apply.
+          </p>
+          {required.map(({ env_var, label, hint_url }) => (
+            <div key={env_var}>
+              <label>
+                {label} · {env_var}
+                <input
+                  type="password"
+                  autoComplete="off"
+                  required
+                  value={keys[env_var] || ""}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setKeys((old) => ({ ...old, [env_var]: value }));
+                    try {
+                      if (value)
+                        sessionStorage.setItem(
+                          "vault_api_key_" + env_var,
+                          value,
+                        );
+                      else
+                        sessionStorage.removeItem("vault_api_key_" + env_var);
+                    } catch {
+                      /* Some third-party frames have no browser storage. */
+                    }
+                    dirty();
+                  }}
+                />
+              </label>
+              {hint_url?.startsWith("https://") && (
+                <a href={hint_url} target="_blank" rel="noopener noreferrer">
+                  Get a key ↗
+                </a>
+              )}
+            </div>
+          ))}
+          <label className="live-switch">
+            <input
+              type="checkbox"
+              required
+              checked={trusted}
+              onChange={(e) => setTrusted(e.target.checked)}
+            />
+            I trust this project to use my key.
+          </label>
+        </fieldset>
+      )}
       {needsModelDownload && (
         <div className="model-banner" role="region" aria-label="Model download">
           <div className="model-banner-info">
@@ -812,7 +1260,7 @@ export default function Showcase({ p }: { p: Full }) {
           </button>
         </div>
       )}
-      {!needsModelDownload && modelStatus.length > 0 && (
+      {!browser && !needsModelDownload && modelStatus.length > 0 && (
         <div className="model-ready row" role="status">
           <CheckCircle2 />
           <span>
@@ -823,7 +1271,9 @@ export default function Showcase({ p }: { p: Full }) {
           </span>
         </div>
       )}
-      <fieldset disabled={busy || downloading}>{render(layout)}</fieldset>
+      <fieldset disabled={busy || downloading || pinning}>
+        {render(layout)}
+      </fieldset>
     </form>
   );
 }

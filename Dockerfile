@@ -26,7 +26,7 @@ COPY requirements.txt runtime-requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt \
     && pip install --no-cache-dir --target /app/.runtime -r runtime-requirements.txt
 
-COPY app.py auth.py demo.py designer.py importer.py models.py worker.py entrypoint.sh ./
+COPY app.py auth.py demo.py designer.py doctor.py importer.py models.py worker.py entrypoint.sh ./
 # The documented GCS mount at /mnt/gcs can also hold database replicas.
 # Only the root server may traverse its parent. Workers receive staged inputs.
 RUN chmod +x /app/entrypoint.sh && mkdir -p /mnt && chmod 0700 /mnt

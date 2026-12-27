@@ -478,21 +478,35 @@ try {
     await button.click();
     await page.getByRole("switch", { name, checked }).waitFor();
   };
-  // A visitor already on the demo sees a calm message after a pause.
+  // Browser WASM projects keep running locally on the visitor's device even when Cloud Run compute is paused.
   await visitor.goto(notebookUrl);
   const runDemo = visitor.getByRole("button", { name: "Run demo" });
   await runDemo.waitFor();
   await toggleGuard("Pause live runs (Compute)", true);
+  await visitor.reload();
+  await visitor.getByText(notice).waitFor();
+  await visitor.getByText(/Runs in your browser \(WASM\)/).waitFor();
+  await runDemo.waitFor();
   await runDemo.click();
-  await visitor.getByText(/demo runner is under high load/).waitFor();
+  await visitor.getByText(/Live · Your Browser \(WASM\)/).waitFor({ timeout: 30000 });
+  await visitor.getByRole("button", { name: "View code" }).click();
+  await visitor.locator(".code").waitFor();
+  // Switching a project to server engine respects the Cloud Run compute pause.
+  const nbId = new URL(notebookUrl).pathname.split("/").pop();
+  const patchEngine = async (engine_mode) => {
+    const res = await page.request.patch(url + "/api/projects/" + nbId, {
+      headers: { "X-Vault": "1" },
+      data: { engine_mode },
+    });
+    assert.equal(res.status(), 200);
+  };
+  await patchEngine("server");
   await visitor.reload();
   await visitor.getByText(notice).waitFor();
   await visitor
     .getByText(/Live runs and model downloads are temporarily paused/)
     .waitFor();
-  await visitor.getByText("Saved example", { exact: true }).waitFor();
-  await visitor.getByRole("button", { name: "View code" }).click();
-  await visitor.locator(".code").waitFor();
+  await patchEngine("auto");
   await toggleGuard("Pause new signups", true);
   await toggleGuard("Pause free AI (AI access)", true);
   await visitor.goto(url + "/@maker-lab");
