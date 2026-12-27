@@ -98,6 +98,8 @@ _BADGE_CACHE: OrderedDict[tuple[str, int, str], tuple[float, bytes]] = OrderedDi
 _BADGE_MAX = 256
 _COVER_PNG_CACHE: OrderedDict[tuple[str, int, str], tuple[float, bytes]] = OrderedDict()
 _COVER_PNG_MAX = 128
+_BUNDLE_CACHE: OrderedDict[tuple[str, int, str], dict] = OrderedDict()
+_BUNDLE_MAX = 128
 _FALLBACK_COVER_PNG: bytes | None = None
 
 _STATIC_GZIP_CACHE: OrderedDict[str, bytes] = OrderedDict()
@@ -145,6 +147,7 @@ def _invalidate_caches(pid: str | None = None, evict_images: bool = False):
             _ACCESS_CACHE.clear()
             _BADGE_CACHE.clear()
             _COVER_PNG_CACHE.clear()
+            _BUNDLE_CACHE.clear()
         else:
             for k in [k for k in _PROJECT_CACHE if k[2] == pid]:
                 _PROJECT_CACHE.pop(k, None)
@@ -154,6 +157,8 @@ def _invalidate_caches(pid: str | None = None, evict_images: bool = False):
                 _BADGE_CACHE.pop(k, None)
             for k in [k for k in _COVER_PNG_CACHE if k[2] == pid]:
                 _COVER_PNG_CACHE.pop(k, None)
+            for k in [k for k in _BUNDLE_CACHE if k[2] == pid]:
+                _BUNDLE_CACHE.pop(k, None)
     if evict_images and pid is not None:
         _evict_project_images(pid)
 
@@ -591,9 +596,10 @@ def _is_project_public_with_expiry(pid: str) -> tuple[bool, float]:
 
 
 def _render_badge_svg(left: str = "Vault", right: str = "Try Live Demo") -> bytes:
-    l_txt = xml_escape(left)
-    r_txt = xml_escape(right)
-    label = xml_escape(f"{left}: {right}")
+    esc = {'"': "&quot;", "'": "&apos;"}
+    l_txt = xml_escape(left, esc)
+    r_txt = xml_escape(right, esc)
+    label = xml_escape(f"{left}: {right}", esc)
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="166" height="24" role="img" aria-label="{label}">'
         f"<title>{label}</title>"
@@ -1816,7 +1822,16 @@ def ai_review_project(pid):
 
 @app.get("/api/projects/<pid>/bundle")
 def project_bundle(pid):
+    # Authorization & hosting-expiry check ALWAYS runs before any cache hit.
     _, _, _, meta, files, spec = load_project_with_spec(pid)
+    data_key = str(DATA)
+    sig = _db_sig()
+    ck = (data_key, sig, pid)
+    with _CACHE_LOCK:
+        hit = _BUNDLE_CACHE.get(ck)
+        if hit is not None:
+            _BUNDLE_CACHE.move_to_end(ck)
+            return hit
     entry_file = next(
         (f for f in files if f["path"] == spec["entry"]),
         files[0] if files else {"path": "demo.py", "text": ""},
@@ -1897,7 +1912,7 @@ def project_bundle(pid):
             )
 
     rev = meta.get("revision") or {}
-    return {
+    result = {
         "blocks": blocks,
         "files": bundle_files,
         "packages": list(doctor_report.get("engine", {}).get("pyodide_packages", [])),
@@ -1908,6 +1923,13 @@ def project_bundle(pid):
         "controls": spec,
         "notebook": "cells" in entry_file,
     }
+    with _CACHE_LOCK:
+        if sig == _db_sig():
+            _BUNDLE_CACHE[ck] = result
+            _BUNDLE_CACHE.move_to_end(ck)
+            while len(_BUNDLE_CACHE) > _BUNDLE_MAX:
+                _BUNDLE_CACHE.popitem(last=False)
+    return result
 
 
 def _validate_revision_path(raw_path: str) -> str:

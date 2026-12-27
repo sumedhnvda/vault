@@ -644,3 +644,129 @@ def test_prop_global_reservations_follow_verified_user_and_budget(setup_cap, ste
             state = users.guard.get()
             assert state["globalFreeAiSetupsUsed"] == sum(setups) <= setup_cap
             assert users.get(uid)["freeAiSetupsUsed"] == setups[i]
+
+
+# 20. Bug regression (Wave 2 audit): stdout & error secret redaction NEVER leaks visitor API keys
+@settings(max_examples=80)
+@given(
+    secret=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd"), whitelist_characters="_-"),
+        min_size=8,
+        max_size=40,
+    ),
+    prefix=st.text(max_size=80),
+    suffix=st.text(max_size=80),
+)
+def test_prop_visitor_secret_redaction_never_leaks(secret, prefix, suffix):
+    raw = f"{prefix}{secret}{suffix}"
+    cleaned = demo._redact_secrets(raw, [secret])
+    assert secret not in cleaned
+
+
+# 21. Bug regression (Wave 2): sanitize_extra_env NEVER passes dangerous/blocked env vars
+@settings(max_examples=80)
+@given(
+    blocked_key=st.sampled_from(
+        [
+            "PATH",
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "HOME",
+            "TMPDIR",
+            "VAULT_ADMIN_KEY",
+            "VAULT_SESSION_SECRET",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "FIREBASE_API_KEY",
+            "GCLOUD_PROJECT",
+        ]
+    ),
+    safe_key=st.sampled_from(["OPENAI_API_KEY", "HF_TOKEN", "GROQ_API_KEY"]),
+    val=st.text(
+        alphabet=st.characters(min_codepoint=32, max_codepoint=126),
+        min_size=1,
+        max_size=120,
+    ),
+)
+def test_prop_sanitize_extra_env_blocks_dangerous_vars(blocked_key, safe_key, val):
+    raw = {blocked_key: val, safe_key: val}
+    # Even if an attacker tries to include blocked_key in allowed_names, it MUST be rejected!
+    with pytest.raises(ImportProblem):
+        demo.sanitize_extra_env(raw, allowed_names={blocked_key, safe_key})
+    # Valid non-blocked key passes cleanly when non-blank and in allowed_names
+    cleaned = demo.sanitize_extra_env({safe_key: val}, allowed_names={safe_key})
+    if val.strip():
+        assert cleaned == {safe_key: val.strip()}
+    else:
+        assert cleaned == {}
+
+
+# 22. Bug regression (Wave 2): _validate_revision_path ALWAYS rejects traversal, hidden, private & binary paths
+@settings(max_examples=100)
+@given(
+    bad_path=st.one_of(
+        st.just("../escape.py"),
+        st.just("a/../../b.py"),
+        st.just("/etc/passwd.py"),
+        st.just(".env"),
+        st.just(".git/config.txt"),
+        st.just("secrets/id_rsa.txt"),
+        st.just("malware.exe"),
+        st.just("payload.so"),
+        st.text(min_size=1, max_size=40).map(lambda s: "../" + s + ".py"),
+        st.text(min_size=1, max_size=40).map(lambda s: "." + s + ".py"),
+    )
+)
+def test_prop_validate_revision_path_blocks_unsafe_paths(bad_path):
+    import app as server
+
+    with pytest.raises(ImportProblem):
+        server._validate_revision_path(bad_path)
+
+
+# 23. Bug regression (Wave 2): _strip_secrets removes secret keys & token patterns at arbitrary nesting
+@settings(max_examples=60)
+@given(
+    secret_key=st.sampled_from(
+        ["api_key", "OPENAI_API_KEY", "token", "secret", "password", "x-vault-api-keys"]
+    ),
+    token_body=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd")),
+        min_size=24,
+        max_size=36,
+    ),
+    safe_val=st.integers(-1000, 1000),
+)
+def test_prop_strip_secrets_nested_never_leaks(secret_key, token_body, safe_val):
+    import app as server
+
+    sk = "sk-" + token_body
+    nested = {
+        "safe": safe_val,
+        secret_key: sk,
+        "nested": [{"msg": f"output {sk} ok", secret_key: "topsecret"}],
+    }
+    cleaned = server._strip_secrets(nested)
+    assert cleaned["safe"] == safe_val
+    assert secret_key not in cleaned
+    assert secret_key not in cleaned["nested"][0]
+    assert sk not in cleaned["nested"][0]["msg"]
+
+
+# 24. Bug regression (Wave 2): SVG badge renderer is ALWAYS XML-safe against XSS payloads
+@settings(max_examples=60)
+@given(
+    left=st.text(min_size=1, max_size=30),
+    right=st.text(min_size=1, max_size=40),
+)
+def test_prop_badge_svg_always_xml_safe(left, right):
+    import app as server
+
+    # Strip XML-illegal C0 control characters before parsing, as XML 1.0 forbids them
+    clean_l = "".join(ch for ch in left if ord(ch) >= 32) or "Vault"
+    clean_r = "".join(ch for ch in right if ord(ch) >= 32) or "Demo"
+    svg = server._render_badge_svg(clean_l, clean_r)
+    root = ET.fromstring(svg)
+    assert root.tag.endswith("svg")
+    assert b"<script" not in svg.lower()

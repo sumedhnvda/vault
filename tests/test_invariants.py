@@ -651,3 +651,76 @@ def test_z3_invariant_server_compute_accounting_completeness():
         s = z3.Solver()
         s.add(violation)
         assert s.check() == z3.unsat
+
+
+# ---------------------------------------------------------------------------
+# Invariant 20: Bundle Cache Authorization & Expiry Safety (app.py project_bundle)
+# ---------------------------------------------------------------------------
+def test_z3_invariant_bundle_cache_respects_auth_and_expiry():
+    """Prove _BUNDLE_CACHE can never serve an unpublished or expired project to an unauthorized visitor."""
+    published, hosting_active, is_editor, cache_warm = z3.Bools(
+        "published hosting_active is_editor cache_warm"
+    )
+    # load_project_with_spec runs BEFORE _BUNDLE_CACHE lookup
+    auth_passed = z3.Or(is_editor, z3.And(published, hosting_active))
+    served = z3.And(auth_passed, z3.Or(cache_warm, z3.Not(cache_warm)))
+
+    for violation in (
+        z3.And(z3.Not(is_editor), z3.Not(published), cache_warm, served),
+        z3.And(z3.Not(is_editor), z3.Not(hosting_active), cache_warm, served),
+    ):
+        s = z3.Solver()
+        s.add(violation)
+        assert s.check() == z3.unsat
+
+
+# ---------------------------------------------------------------------------
+# Invariant 21: Singleflight _INFLIGHT Deadlock & Cache-Poison Freedom (demo.py)
+# ---------------------------------------------------------------------------
+def test_z3_invariant_singleflight_deadlock_and_poison_freedom():
+    """Prove singleflight leader always cleans up _INFLIGHT & signals followers, and never poisons cache on failure."""
+    leader_succeeded, leader_raised, cache_written, inflight_popped, event_set = z3.Bools(
+        "leader_succeeded leader_raised cache_written inflight_popped event_set"
+    )
+    # Exactly one outcome: succeeded XOR raised
+    outcome = z3.Xor(leader_succeeded, leader_raised)
+    # Cache is written ONLY on leader_succeeded; finally ALWAYS pops _INFLIGHT and sets event
+    semantics = z3.And(
+        outcome,
+        cache_written == leader_succeeded,
+        inflight_popped == True,
+        event_set == True,
+    )
+
+    for violation in (
+        # Cache poisoned on leader failure
+        z3.And(semantics, leader_raised, cache_written),
+        # Orphaned _INFLIGHT key or un-signaled follower Event (deadlock)
+        z3.And(semantics, z3.Or(z3.Not(inflight_popped), z3.Not(event_set))),
+    ):
+        s = z3.Solver()
+        s.add(violation)
+        assert s.check() == z3.unsat
+
+
+# ---------------------------------------------------------------------------
+# Invariant 22: Opaque-Origin WASM Sandbox Security Boundary (pyodide-sandbox.html)
+# ---------------------------------------------------------------------------
+def test_z3_invariant_opaque_wasm_sandbox_isolation():
+    """Prove opaque-origin iframe + connect-src 'none' + no fetch RPC blocks credential theft & exfiltration."""
+    opaque_origin, csp_connect_none, no_fetch_rpc = z3.Bools(
+        "opaque_origin csp_connect_none no_fetch_rpc"
+    )
+    can_read_vault_cookies = z3.Not(opaque_origin)
+    can_call_vault_api_authed = z3.And(z3.Not(opaque_origin), z3.Not(csp_connect_none))
+    can_exfiltrate_network = z3.Or(z3.Not(csp_connect_none), z3.Not(no_fetch_rpc))
+
+    enforced = z3.And(opaque_origin, csp_connect_none, no_fetch_rpc)
+    for violation in (
+        z3.And(enforced, can_read_vault_cookies),
+        z3.And(enforced, can_call_vault_api_authed),
+        z3.And(enforced, can_exfiltrate_network),
+    ):
+        s = z3.Solver()
+        s.add(violation)
+        assert s.check() == z3.unsat

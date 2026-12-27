@@ -124,12 +124,23 @@ function browserResult(data: BrowserRunResult): BrowserRunResult {
   };
 }
 
+// Cache verified runtime/package bytes in memory so subsequent runs skip
+// re-fetching, re-hashing SRI digests, and re-parsing pyodide-lock.json.
+const runtimeBytesCache = new Map<string, Uint8Array>();
+let cachedLockPackages: Record<
+  string,
+  { file_name: string; sha256: string; depends: string[] }
+> | null = null;
+
 async function prepareRuntime(
   req: BrowserRunRequest,
   signal: AbortSignal,
   progress?: (p: BrowserRunProgress) => void,
 ) {
-  async function download(url: URL, integrity?: string) {
+  async function download(url: URL, integrity?: string): Promise<ArrayBuffer> {
+    const cacheKey = url.href + "|" + (integrity || "");
+    const hit = runtimeBytesCache.get(cacheKey);
+    if (hit) return hit.slice().buffer;
     const response = await fetch(url, {
       credentials: "omit",
       redirect: "error",
@@ -137,7 +148,9 @@ async function prepareRuntime(
       integrity,
     });
     if (!response.ok) throw new Error("Runtime unavailable");
-    return response.arrayBuffer();
+    const buf = await response.arrayBuffer();
+    runtimeBytesCache.set(cacheKey, new Uint8Array(buf));
+    return buf.slice(0);
   }
   const packages = new Set(
     req.packages.map((name) => {
@@ -182,9 +195,11 @@ async function prepareRuntime(
       status: "loading_packages",
       detail: "Loading " + [...packages].join(", ") + "...",
     });
-    const lock = JSON.parse(
-      new TextDecoder().decode(assets["pyodide-lock.json"]),
-    ).packages;
+    const lock =
+      cachedLockPackages ??
+      (cachedLockPackages = JSON.parse(
+        new TextDecoder().decode(assets["pyodide-lock.json"]),
+      ).packages);
     const required = new Set(packages);
     for (const name of required) {
       if (!Object.hasOwn(lock, name)) throw new Error("Unknown Python package");
